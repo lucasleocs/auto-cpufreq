@@ -8,6 +8,20 @@ MID="$((`tput cols` / 2))"
 SHARE_DIR=/opt/auto-cpufreq/current/share
 [ -d "$SHARE_DIR/scripts" ] || SHARE_DIR=/usr/local/share/auto-cpufreq
 
+source_mode=false
+check_only=false
+for option in "$@"; do
+    case "$option" in
+      --source) source_mode=true;;
+      --check) check_only=true;;
+      *) echo "Error: Unknown daemon installation option: $option"; exit 1;;
+    esac
+done
+if $check_only && ! $source_mode; then
+    echo "Error: --check requires --source."
+    exit 1
+fi
+
 echo
 printf "%0.s─" $(seq $(( (MID-(${#1}/2)-2) / 2 )))
 printf " Running auto-cpufreq daemon install script "
@@ -18,6 +32,24 @@ echo; echo
 if ((EUID != 0)); then
   echo; echo "Must be run as root (i.e: 'sudo $0')."; echo
   exit 1
+fi
+
+# Check before making host changes, and again immediately before deployment.
+# Existing source units (including partial deployments) must be removed first.
+if $source_mode; then
+    case "$(ps h -o comm 1)" in
+      dinit|init|runit|systemd|s6-svscan) ;;
+      *) echo "Error: Unsupported init system; the daemon was not installed."; exit 1;;
+    esac
+    bash "$SHARE_DIR/scripts/auto-cpufreq-remove.sh" --source --check
+    status=$?
+    if [ "$status" -eq 10 ]; then
+      echo "Error: Remove the existing auto-cpufreq daemon before installing it."
+      exit 1
+    elif [ "$status" -ne 0 ]; then
+      exit "$status"
+    fi
+    $check_only && exit 0
 fi
 
 # First argument is the init name, second argument is the start command, third argument is the enable command
@@ -75,8 +107,6 @@ function runit_service_is_managed {
         && [ ! -L "$service_dir/run" ] \
         && cmp -s -- "$managed_run" "$service_dir/run" \
         || return 1
-    elif [ -e "$service_dir/supervise" ] || [ -L "$service_dir/supervise" ]; then
-      return 1
     fi
 
     [ ! -e "$service_dir/supervise" ] \
@@ -108,14 +138,22 @@ function s6_service_is_managed {
 case "$(ps h -o comm 1)" in
   dinit) 
     echo -e "\n* Deploying auto-cpufreq (dinit) unit file"
-    cp "$SHARE_DIR/scripts/auto-cpufreq-dinit" /etc/dinit.d/auto-cpufreq || exit $?
+    if $source_mode; then
+      publish_service_file "$SHARE_DIR/scripts/auto-cpufreq-dinit" /etc/dinit.d/auto-cpufreq 644 /etc/dinit.d || exit $?
+    else
+      cp "$SHARE_DIR/scripts/auto-cpufreq-dinit" /etc/dinit.d/auto-cpufreq || exit $?
+    fi
 
     auto_cpufreq_install "dinit" "dinitctl start auto-cpufreq" "dinitctl enable auto-cpufreq" || exit $?
   ;;
   init) 
     echo -e "\n* Deploying auto-cpufreq openrc unit file"
-    cp "$SHARE_DIR/scripts/auto-cpufreq-openrc" /etc/init.d/auto-cpufreq || exit $?
-    chmod +x /etc/init.d/auto-cpufreq || exit $?
+    if $source_mode; then
+      publish_service_file "$SHARE_DIR/scripts/auto-cpufreq-openrc" /etc/init.d/auto-cpufreq 755 /etc/init.d || exit $?
+    else
+      cp "$SHARE_DIR/scripts/auto-cpufreq-openrc" /etc/init.d/auto-cpufreq || exit $?
+      chmod +x /etc/init.d/auto-cpufreq || exit $?
+    fi
 
     auto_cpufreq_install "openrc" "rc-service auto-cpufreq start" "rc-update add auto-cpufreq" || exit $?
   ;;
@@ -194,6 +232,18 @@ case "$(ps h -o comm 1)" in
     systemctl daemon-reload || exit $?
 
     auto_cpufreq_install "systemd" "systemctl start auto-cpufreq" "systemctl enable auto-cpufreq" || exit $?
+    # Type=simple may report a successful start before Python has imported
+    # its modules. Require a stable, active process, not a restart loop.
+    if $source_mode; then
+      pid="$(systemctl show -p MainPID --value auto-cpufreq.service)" || exit $?
+      sleep 2
+      if ! systemctl is-active --quiet auto-cpufreq.service \
+        || [ -z "$pid" ] || [ "$pid" = 0 ] \
+        || [ "$(systemctl show -p MainPID --value auto-cpufreq.service)" != "$pid" ]; then
+        echo "Error: auto-cpufreq failed to stay running. See: journalctl -u auto-cpufreq.service"
+        exit 1
+      fi
+    fi
   ;;
   s6-svscan)
     for required_command in flock s6-service s6-db-reload s6-rc; do
