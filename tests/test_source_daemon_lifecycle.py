@@ -1,0 +1,203 @@
+"""Source deployment/update regressions without hardware, services or host writes."""
+import ast
+import os
+import shutil
+import stat
+import tempfile
+import unittest
+from fcntl import LOCK_EX, LOCK_NB, flock
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+
+CORE = Path(__file__).resolve().parents[1] / "auto_cpufreq/core.py"
+FUNCTIONS = {
+    "_change_source_daemon", "_source_daemon_operation",
+    "is_source_installation", "_install_update_from_staging", "new_update",
+}
+
+
+def core_functions(**namespace):
+    tree = ast.parse(CORE.read_text())
+    tree.body = [node for node in tree.body
+                 if isinstance(node, ast.FunctionDef) and node.name in FUNCTIONS]
+    exec(compile(tree, str(CORE), "exec"), namespace)
+    return namespace
+
+
+def root_owned(result):
+    values = list(result)
+    values[4] = 0
+    return os.stat_result(values)
+
+
+class SourceDaemonTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.install_root = self.root / "opt"
+        self.lock = self.root / "lock"
+        self.public = self.root / "bin"
+        self.scripts = self.root / "scripts"
+        for p in (self.install_root, self.public, self.scripts):
+            p.mkdir()
+        self.helpers = (
+            "auto-cpufreq-remove", "auto-cpufreq-install", "cpufreqctl.auto-cpufreq",
+        )
+        for helper, template in zip(
+                self.helpers, ("auto-cpufreq-remove.sh", "auto-cpufreq-install.sh", "cpufreqctl.sh")):
+            (self.scripts / template).write_text(helper)
+        self.stats = self.install_root / "stats"
+        self.override = self.install_root / "override.pickle"
+        self.turbo_override = self.install_root / "turbo-override.pickle"
+        self.state = self.install_root / ".power-state"
+        self.calls = []
+        self.failures = {}
+        self.change = core_functions(
+            Path=self.mapped_path, os=os,
+            mkstemp=tempfile.mkstemp,
+            S_ISDIR=stat.S_ISDIR, S_ISREG=stat.S_ISREG,
+            flock=flock, LOCK_EX=LOCK_EX, LOCK_NB=LOCK_NB,
+            SCRIPTS_DIR=self.scripts, SOURCE_INSTALL_ROOT=self.install_root,
+            auto_cpufreq_stats_path=self.stats,
+            governor_override_state=self.override,
+            turbo_override_state=self.turbo_override,
+            tlp_service_detect=lambda: None,
+            _source_script=self.source_script,
+        )
+        real_stat = Path.stat
+        real_lstat = Path.lstat
+        real_fstat = os.fstat
+        for mock in (
+            patch.object(Path, "stat", lambda p, *args, **kwargs: root_owned(
+                real_stat(p, *args, **kwargs)) if p.is_relative_to(self.root)
+                else real_stat(p, *args, **kwargs)),
+            patch.object(Path, "lstat", lambda p, *args, **kwargs: root_owned(
+                real_lstat(p, *args, **kwargs)) if p.is_relative_to(self.root)
+                else real_lstat(p, *args, **kwargs)),
+            patch.object(os, "fstat", lambda fd: root_owned(real_fstat(fd))),
+        ):
+            mock.start()
+            self.addCleanup(mock.stop)
+
+    def mapped_path(self, path):
+        if str(path).startswith("/usr/local/bin/"):
+            return self.public / Path(path).name
+        if str(path) == "/run/auto-cpufreq":
+            return self.lock
+        p = Path(path)
+        if not p.is_relative_to(self.root):
+            raise AssertionError("unmapped path: " + str(path))
+        return p
+
+    def source_script(self, name, *args):
+        command = (name, *args)
+        self.calls.append(command)
+        status = self.failures.get(command, 0)
+        if name == "auto-cpufreq-power-state.sh" and args == ("disable",):
+            self.state.mkdir(exist_ok=True)
+        elif name == "auto-cpufreq-power-state.sh" and args == ("restore",) and not status:
+            self.state.rmdir()
+        return status
+
+    def assert_helpers(self, present):
+        for name in self.helpers:
+            self.assertEqual((self.public / name).exists(), present, name)
+
+    def test_install_then_remove_orders_power_and_service_changes(self):
+        self.assertEqual(self.change["_change_source_daemon"](True), 0)
+        self.assert_helpers(True)
+        self.assertEqual(self.calls[-2:], [
+            ("auto-cpufreq-power-state.sh", "disable"),
+            ("auto-cpufreq-install.sh", "--source"),
+        ])
+        self.override.write_text("override")
+        self.stats.write_text("stats")
+        self.assertEqual(self.change["_change_source_daemon"](False), 0)
+        self.assertEqual(self.calls[-2:], [
+            ("auto-cpufreq-remove.sh", "--source"),
+            ("auto-cpufreq-power-state.sh", "restore"),
+        ])
+        self.assert_helpers(False)
+        self.assertFalse(self.state.exists())
+        self.assertFalse(self.stats.exists())
+        self.assertFalse(self.override.exists())
+
+    def test_deploy_failure_rolls_back_and_stop_failure_preserves_state(self):
+        for stop_fails in (False, True):
+            with self.subTest(stop_fails=stop_fails):
+                self.calls.clear()
+                self.failures[
+                    ("auto-cpufreq-install.sh", "--source")] = 1
+                self.failures[
+                    ("auto-cpufreq-remove.sh", "--source")] = int(stop_fails)
+                self.assertNotEqual(self.change["_change_source_daemon"](True), 0)
+                self.assert_helpers(stop_fails)
+                self.assertEqual(self.state.exists(), stop_fails)
+                self.assertIn(("auto-cpufreq-remove.sh", "--source"), self.calls)
+                self.assertEqual(
+                    ("auto-cpufreq-power-state.sh", "restore") in self.calls,
+                    not stop_fails,
+                )
+
+    def test_runtime_path_conflict_leaves_helpers_and_services_untouched(self):
+        self.stats.symlink_to(self.install_root / "not-managed")
+        self.assertNotEqual(self.change["_change_source_daemon"](True), 0)
+        self.assert_helpers(False)
+        self.assertTrue(self.stats.is_symlink())
+        self.assertFalse(self.state.exists())
+        self.assertFalse(any(command[-1] in ("disable", "restore")
+                             for command in self.calls))
+
+    def test_service_ownership_failure_prevents_changes(self):
+        self.failures[("auto-cpufreq-remove.sh", "--source", "--check")] = 1
+        self.assertNotEqual(self.change["_change_source_daemon"](True), 0)
+        self.assert_helpers(False)
+        self.assertEqual(self.calls, [("auto-cpufreq-remove.sh", "--source", "--check")])
+
+    def test_lock_conflict_and_stale_generation_never_change_services(self):
+        old = self.install_root / "releases/old/venv"
+        new = self.install_root / "releases/new/venv"
+        old.mkdir(parents=True)
+        new.mkdir(parents=True)
+        (self.install_root / "current").symlink_to(new.parent)
+        self.change["SOURCE_PACKAGE_FILE"] = old / "core.py"
+        change = Mock(return_value=0)
+        self.change["_change_source_daemon"] = change
+        self.assertTrue(self.change["is_source_installation"]())
+        self.lock.mkdir()
+        fd = os.open(self.lock, os.O_RDONLY)
+        try:
+            flock(fd, LOCK_EX | LOCK_NB)
+            self.assertEqual(self.change["_source_daemon_operation"](False), 1)
+        finally:
+            os.close(fd)
+        self.assertEqual(self.change["_source_daemon_operation"](False), 1)
+        change.assert_not_called()
+        self.change["SOURCE_PACKAGE_FILE"] = new / "core.py"
+        self.assertEqual(self.change["_source_daemon_operation"](False), 0)
+        change.assert_called_once_with(False)
+
+
+class SourceUpdateTests(unittest.TestCase):
+    def test_failed_fetch_never_stops_daemon(self):
+        with tempfile.TemporaryDirectory() as directory:
+            before_install = Mock(return_value=True)
+            run = Mock(side_effect=lambda command, **kwargs: SimpleNamespace(
+                returncode=int("fetch" in command)))
+            update = core_functions(
+                run=run, GITHUB="https://example.invalid/auto-cpufreq",
+                mkdtemp=tempfile.mkdtemp,
+                rmtree=shutil.rmtree,
+            )["new_update"]
+            self.assertFalse(update(directory, "v3.2.1", before_install))
+            before_install.assert_not_called()
+            self.assertFalse(any("./auto-cpufreq-installer" in args[0]
+                                 for args, _ in run.call_args_list))
+            self.assertEqual(list(Path(directory).iterdir()), [])
+
+
+if __name__ == "__main__":
+    unittest.main()
