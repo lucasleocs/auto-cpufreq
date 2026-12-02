@@ -4,29 +4,43 @@
 # reference: https://github.com/AdnanHodzic/auto-cpufreq
 # Thanks to https://github.com/errornonamer for openrc fix
 
-MID="$((`tput cols` / 2))"
 SHARE_DIR=/opt/auto-cpufreq/current/share
 [ -d "$SHARE_DIR/scripts" ] || SHARE_DIR=/usr/local/share/auto-cpufreq
 
 source_mode=false
 check_only=false
+state_only=false
+health_only=false
 for option in "$@"; do
     case "$option" in
       --source) source_mode=true;;
       --check) check_only=true;;
-      *) echo "Error: Unknown daemon removal option: $option"; exit 1;;
+      --state) state_only=true;;
+      --health) state_only=true; health_only=true;;
+      *) echo "Error: Unknown daemon removal option: $option" >&2; exit 1;;
     esac
 done
-if $check_only && ! $source_mode; then
-    echo "Error: --check requires --source."
+if $state_only; then
+    exec 3>&1 1>&2
+fi
+if { $check_only || $state_only; } && ! $source_mode; then
+    echo "Error: --check, --state and --health require --source."
     exit 1
 fi
 
-echo
-printf "%0.s─" $(seq $(( (MID-(${#1}/2)-2) / 2 )))
-printf " Running auto-cpufreq daemon removal script "
-printf "%0.s─" $(seq $(( (MID-(${#1}/2)-2) / 2 )))
-echo; echo
+if $check_only && $state_only; then
+    echo "Error: --check cannot be combined with --state or --health."
+    exit 1
+fi
+
+if ! $state_only; then
+  MID="$((`tput cols` / 2))"
+  echo
+  printf "%0.s─" $(seq $(( (MID-(${#1}/2)-2) / 2 )))
+  printf " Running auto-cpufreq daemon removal script "
+  printf "%0.s─" $(seq $(( (MID-(${#1}/2)-2) / 2 )))
+  echo; echo
+fi
 
 # root check
 if ((EUID != 0)); then
@@ -89,23 +103,38 @@ EOF
 # Check ownership without changing anything. An absent service is success,
 # 10 denotes a recognized source deployment, and 1 denotes a conflict.
 function source_check_result {
+    if $state_only; then
+      if [ "$1" = absent ]; then
+        printf '%s\n' absent >&3
+      elif [ -n "${2:-}" ]; then
+        printf '%s\n' "$2" >&3
+      else
+        echo "Error: Cannot determine or preserve the installed daemon state."
+        exit 1
+      fi
+      exit 0
+    fi
     $check_only || return 0
     if [ "$1" = present ]; then exit 10; else exit 0; fi
 }
 
 function query_systemd_state {
     local state status=0 key value
-    state="$(systemctl show --no-pager -p LoadState -p FragmentPath -p DropInPaths -p ActiveState auto-cpufreq.service)" || status=$?
+    state="$(systemctl show --no-pager -p LoadState -p FragmentPath -p DropInPaths -p ActiveState -p UnitFileState -p SubState auto-cpufreq.service)" || status=$?
     fragment=
     dropins=
     active=
     load_state=
+    unit_file_state=
+    sub_state=
     while IFS='=' read -r key value; do
       case "$key" in
         FragmentPath) fragment="$value";;
         DropInPaths) dropins="$value";;
         ActiveState) active="$value";;
         LoadState) load_state="$value";;
+        UnitFileState) unit_file_state="$value";;
+        SubState) sub_state="$value";;
       esac
     done <<< "$state"
     if [ "$status" -ne 0 ] && ! { [ "$load_state" = not-found ] && [ "$active" = inactive ] && [ -z "$fragment" ]; }; then
@@ -212,15 +241,63 @@ function openrc_disable {
     return 0
 }
 
+function state_conflict {
+    echo "Error: Cannot preserve $1 daemon state: $2"
+    exit 1
+}
+
+# Health uses the same ownership and intent query as --state, but rejects
+# a service which actually failed even if its requested state is "active".
+function report_failed {
+    if $health_only; then
+      echo "Error: auto-cpufreq ($1) is failing."
+      exit 1
+    fi
+}
+
 case "$(ps h -o comm 1)" in
   dinit)
+    enabled=disabled
+    if $source_mode; then
+      for link in /etc/dinit.d/*.d/auto-cpufreq; do
+        [ -e "$link" ] || [ -L "$link" ] || continue
+        [ "$link" = /etc/dinit.d/boot.d/auto-cpufreq ] && [ -L "$link" ] \
+          && [ "$(readlink -m -- "$link")" = /etc/dinit.d/auto-cpufreq ] \
+          || state_conflict dinit "custom dependency link: $link"
+        enabled=enabled
+      done
+    fi
     if [ -e /etc/dinit.d/auto-cpufreq ] || [ -L /etc/dinit.d/auto-cpufreq ]; then
       if $source_mode && ! service_file_is_managed /etc/dinit.d/auto-cpufreq auto-cpufreq-dinit; then
         echo "Error: Refusing to remove an unmanaged dinit service."
         exit 1
       fi
+      if $state_only; then
+        listing="$(dinitctl list)" || exit $?
+        running=inactive
+        while IFS= read -r line; do
+          case "$line" in
+            *" auto-cpufreq"|*" auto-cpufreq "*)
+              indicator="${line%% auto-cpufreq*}"
+              case "$indicator" in
+                *'<<'*|*'>>'*) state_conflict dinit "service is changing state";;
+                *'+'*) running=active;;
+                *'X'*) report_failed dinit; if [ "$enabled" = enabled ]; then running=active; fi;;
+                *'-'*) ;;
+                *) state_conflict dinit "unknown service status";;
+              esac;;
+          esac
+        done <<< "$listing"
+        # dinitctl enable also starts the service via the active boot service.
+        [ "$enabled-$running" != enabled-inactive ] || state_conflict dinit "enabled but stopped"
+        source_check_result present "$enabled-$running"
+      fi
       source_check_result present
-      auto_cpufreq_remove "dinit" "dinitctl stop --ignore-unstarted auto-cpufreq" "dinitctl disable auto-cpufreq" "/etc/dinit.d/auto-cpufreq" || exit $?
+      dinit_disable="dinitctl disable auto-cpufreq"
+      if $source_mode && [ ! -e /etc/dinit.d/boot.d/auto-cpufreq ] && [ ! -L /etc/dinit.d/boot.d/auto-cpufreq ]; then
+        dinit_disable=""
+      fi
+      auto_cpufreq_remove "dinit" "dinitctl stop --ignore-unstarted auto-cpufreq" "$dinit_disable" "/etc/dinit.d/auto-cpufreq" || exit $?
     else
       if $source_mode && { [ -e /etc/dinit.d/boot.d/auto-cpufreq ] || [ -L /etc/dinit.d/boot.d/auto-cpufreq ]; }; then
         echo "Error: A dinit enablement link remains without a verifiable service definition. Inspect it before retrying."
@@ -235,6 +312,33 @@ case "$(ps h -o comm 1)" in
       if $source_mode && ! service_file_is_managed /etc/init.d/auto-cpufreq auto-cpufreq-openrc; then
         echo "Error: Refusing to remove an unmanaged OpenRC service."
         exit 1
+      fi
+      if $source_mode; then
+        enabled=disabled
+        for link in /etc/runlevels/*/auto-cpufreq; do
+          [ -e "$link" ] || [ -L "$link" ] || continue
+          [ "$link" = /etc/runlevels/default/auto-cpufreq ] && [ -L "$link" ] \
+            && [ "$(readlink -f -- "$link")" = /etc/init.d/auto-cpufreq ] \
+            || state_conflict OpenRC "custom runlevel membership: $link"
+          enabled=enabled
+        done
+        membership="$(rc-update show)" || exit $?
+        while read -r service separator runlevels; do
+          [ "$service" = auto-cpufreq ] && [ "$separator" = '|' ] || continue
+          [ "$enabled" = enabled ] && [ "$runlevels" = default ] \
+            || state_conflict OpenRC "custom runlevel membership: $runlevels"
+        done <<< "$membership"
+      fi
+      if $state_only; then
+        service_status=0
+        rc-service auto-cpufreq status >/dev/null || service_status=$?
+        case "$service_status" in
+          0) running=active;;
+          3) running=inactive;;
+          32) report_failed OpenRC; if [ "$enabled" = enabled ]; then running=active; else running=inactive; fi;;
+          *) state_conflict OpenRC "unknown status ($service_status)";;
+        esac
+        source_check_result present "$enabled-$running"
       fi
       source_check_result present
       auto_cpufreq_remove "openrc" "rc-service --ifexists --ifstarted auto-cpufreq stop" "openrc_disable" "/etc/init.d/auto-cpufreq" || exit $?
@@ -271,6 +375,30 @@ case "$(ps h -o comm 1)" in
         fi
       fi
       if [ -e "$active_link" ] || [ -L "$active_link" ] || [ -d "$service_dir" ]; then
+        if $state_only; then
+          local status status_code=0
+          [ -f "$service_dir/run" ] || state_conflict runit "incomplete service definition"
+          if [ -L "$active_link" ]; then
+            status="$(LC_ALL=C sv status "$active_link")" || exit $?
+            case "$status" in
+              run:*", want down"*|down:*)
+                [[ "$status" = down:*", want up"* ]] || state_conflict runit "enabled but stopped"
+                report_failed runit;;
+              run:*", paused"*|run:*", got TERM"*|run:*", normally down"*)
+                state_conflict runit "service is paused, terminating or normally down";;
+              run:*) ;;
+              *) state_conflict runit "unknown status: $status";;
+            esac
+            source_check_result present enabled-active
+          fi
+          if [ -d "$service_dir/supervise" ]; then
+            status="$(LC_ALL=C sv status "$service_dir" 2>&1)" || status_code=$?
+            if [ "$status_code" -eq 0 ] || [[ "$status" != *'runsv not running'* ]]; then
+              state_conflict runit "service is still supervised without its enablement link"
+            fi
+          fi
+          source_check_result present disabled-inactive
+        fi
         source_check_result present
       else
         source_check_result absent
@@ -363,7 +491,50 @@ case "$(ps h -o comm 1)" in
         fi
         owned_link=true
       fi
+      for link in /etc/systemd/system/*.wants/auto-cpufreq.service /etc/systemd/system/*.requires/auto-cpufreq.service \
+        /run/systemd/system/*.wants/auto-cpufreq.service /run/systemd/system/*.requires/auto-cpufreq.service; do
+        [ "$link" = "$systemd_wants" ] && continue
+        if [ -e "$link" ] || [ -L "$link" ]; then
+          echo "Error: Custom auto-cpufreq enablement: $link"
+          exit 1
+        fi
+      done
+      # Explicit runtime-only, masked or aliased states are not managed
+      # persistent enablement, even during a retry with saved daemon intent.
+      case "$unit_file_state" in
+        enabled-runtime|linked|linked-runtime|masked|masked-runtime|alias)
+          state_conflict systemd "$unit_file_state";;
+      esac
       if $owned_unit || $owned_link || [ "$fragment" = "$systemd_unit" ]; then
+        if $state_only; then
+          # Preserve the persistent enablement and current intent separately.
+          # Runtime-only links, masks, aliases and transitional states cannot
+          # be reconstructed by the source installer.
+          desired_enabled=disabled
+          if $owned_link; then desired_enabled=enabled; fi
+          if [ "$unit_file_state" != "$desired_enabled" ] \
+            && ! { ! $owned_unit && $owned_link && [ -z "$unit_file_state" ]; }; then
+            echo "Error: Cannot preserve systemd unit-file state: $unit_file_state"
+            exit 1
+          fi
+          case "$active" in
+            active) desired_active=active;;
+            inactive) desired_active=inactive;;
+            failed)
+              report_failed systemd
+              if $owned_link; then desired_active=active; else desired_active=inactive; fi;;
+            activating)
+              if [ "$sub_state" = auto-restart ] && $owned_link; then
+                report_failed systemd
+                desired_active=active
+              else
+                echo "Error: auto-cpufreq is changing state. Retry when it settles."
+                exit 1
+              fi;;
+            *) echo "Error: Cannot preserve systemd active state: $active"; exit 1;;
+          esac
+          source_check_result present "$desired_enabled-$desired_active"
+        fi
         source_check_result present
       else
         source_check_result absent
@@ -372,6 +543,13 @@ case "$(ps h -o comm 1)" in
     fi
 
     if $owned_unit; then
+      # Reset counters while the owned service is still loaded. A new inactive
+      # service may not be loaded at all, so reset-failed after deployment
+      # would be unreliable. State/check exits above never execute this step.
+      if $source_mode && { [ "$active" = failed ] || [ "$active" = active ] \
+        || [ "$sub_state" = auto-restart ]; }; then
+        systemctl reset-failed auto-cpufreq.service || exit $?
+      fi
       echo -e "\n* Stopping auto-cpufreq daemon (systemd) service"
       if ! $source_mode || [ "$load_state" != not-found ] || [ "$active" != inactive ]; then
         systemctl stop auto-cpufreq || exit $?
@@ -390,7 +568,10 @@ case "$(ps h -o comm 1)" in
       rm -f -- "$systemd_unit" || exit $?
     else
       # A retry may see only the original, now-dangling enablement link.
-      if $owned_link; then rm -f -- "$systemd_wants" || exit $?; fi
+      if $owned_link; then
+        if [ "$active" = failed ]; then systemctl reset-failed auto-cpufreq.service || exit $?; fi
+        rm -f -- "$systemd_wants" || exit $?
+      fi
       echo -e "\n* auto-cpufreq systemd unit is already removed"
     fi
 
@@ -430,7 +611,24 @@ case "$(ps h -o comm 1)" in
       echo "Error: Refusing to remove an unmanaged s6 service path: $s6_service_dir"
       exit 1
     fi
+    if $source_mode; then
+      enabled=disabled
+      for entry in /etc/s6/adminsv/*/contents.d/auto-cpufreq; do
+        [ -e "$entry" ] || [ -L "$entry" ] || continue
+        [ "$entry" = "$s6_bundle_entry" ] && [ -f "$entry" ] && [ ! -L "$entry" ] && [ ! -s "$entry" ] \
+          || state_conflict s6 "custom bundle membership: $entry"
+        enabled=enabled
+      done
+    fi
     if [ -d "$s6_service_dir" ] || [ -d "$s6_removing_dir" ] || [ -e "$s6_bundle_entry" ] || [ -L "$s6_bundle_entry" ]; then
+      if $state_only; then
+        [ ! -d "$s6_removing_dir" ] && [ -f "$s6_service_dir/run" ] && [ -f "$s6_service_dir/type" ] \
+          || state_conflict s6 "unfinished lifecycle operation"
+        live="$(s6-rc -a list 8<&-)" || exit $?
+        running=inactive
+        if grep -qx auto-cpufreq <<< "$live"; then running=active; fi
+        source_check_result present "$enabled-$running"
+      fi
       source_check_result present
     else
       source_check_result absent

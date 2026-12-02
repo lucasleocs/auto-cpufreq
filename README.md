@@ -83,6 +83,7 @@ Example of `auto-cpufreq --stats` CLI output (v3.2.0)
   - [Battery config](#battery-config)
   - [Ignoring power supplies](#ignoring-power-supplies)
 - [Troubleshooting](#troubleshooting)
+  - [Recovering an older source installation](#recovering-an-older-source-installation)
   - [AUR](#aur)
 - [Discussion](#discussion)
 - [Donate](#donate)
@@ -160,7 +161,7 @@ git clone https://github.com/AdnanHodzic/auto-cpufreq.git
 cd auto-cpufreq && sudo ./auto-cpufreq-installer
 ```
 
-When replacing an existing source installation, remove its auto-cpufreq daemon first if the installer asks you to do so. Earlier versioned generations are retained until the source installation is removed.
+When replacing an existing source installation, the installer builds a fresh virtual environment and preserves the previous daemon state, including installations without a daemon. The current and previous generations are retained; older generations are removed when safe. Your configuration and runtime overrides are preserved.
 
 ### Debian repositories (.deb package)
 
@@ -684,17 +685,21 @@ If installed via Snap package, daemon status can be viewed as follows:
 
 ### Update - auto-cpufreq update
 
-For source installations, the updater checks the [latest published release](https://github.com/AdnanHodzic/auto-cpufreq/releases), clones that exact release tag, and installs it through [auto-cpufreq-installer](#auto-cpufreq-installer). If the [auto-cpufreq daemon](#install---auto-cpufreq-daemon) was installed, the updater downloads the release before removing and reinstalling the daemon; otherwise the daemon remains uninstalled. The updater does not install the development `master` branch.
+For source installations, update auto-cpufreq by running:
 
-The installer builds and verifies the new release as a separate generation before selecting it through `/opt/auto-cpufreq/current`. Download, daemon removal, installation, and final command failures stop the updater without reporting success; a candidate that fails before activation does not replace the active generation.
+```bash
+sudo auto-cpufreq --update
+```
 
-Source updates hold the same operation lock as the installer and daemon management until the update finishes. Close any running `--live` session before installing, removing or updating. Releases that do not support sharing this lock must be installed manually with their source installer.
+The updater checks the [latest published release](https://github.com/AdnanHodzic/auto-cpufreq/releases), downloads that exact release tag, and runs the source installer. It does not depend on the installed virtual environment, so it can also replace a damaged environment with a fresh one. If the latest release is already installed and healthy, no reinstallation is needed. This command can also retry an interrupted source update.
 
-Update auto-cpufreq by running: `sudo auto-cpufreq --update`. By default, the selected release tag is cloned to a uniquely named staging directory under `/opt/auto-cpufreq/source`; the updater removes that staging directory after the attempt finishes.
+The installer verifies the new generation before switching to it and preserves whether the source daemon was enabled and running. An enabled daemon that has failed is started again; a removed daemon remains removed. If an update fails, it reports the error instead of claiming success.
 
-Update and create the staging directory under a custom parent by running: `sudo auto-cpufreq --update=/path/to/directory`
+Source updates hold the same operation lock as the installer and daemon management until the update finishes. Close any running `--live` or `--monitor` session before installing, removing or updating. By default, the release is downloaded to a temporary directory under `/opt/auto-cpufreq/source`. To use a different secure, root-owned staging parent, run `sudo auto-cpufreq --update=/path/to/directory`.
 
-Development checkouts are not advanced by `--update`. To replace a development installation while its daemon is installed, run `sudo auto-cpufreq --remove`, install the desired Git revision with `sudo ./auto-cpufreq-installer --install`, and then run `sudo auto-cpufreq --install` to deploy the daemon from the new generation.
+Development checkouts are not advanced by `--update`. To replace one, run `sudo ./auto-cpufreq-installer --install` from the desired revision. For installations managed by a distribution package manager, use that package manager to update instead.
+
+If an older installation cannot run its updater at all, see [Recovering an older source installation](#recovering-an-older-source-installation).
 
 ### Remove - auto-cpufreq daemon
 
@@ -706,13 +711,7 @@ This does, in part, the equivalent of `systemctl stop auto-cpufreq && systemctl 
 
 Removing the daemon does not uninstall the source-installed CLI or GUI. To remove the complete source installation, run `sudo bash ./auto-cpufreq-installer --remove` from an auto-cpufreq source directory.
 
-The source installer can remove an installation even if its virtual environment no longer works (for example, after a distribution upgrades Python). From a current source checkout, run:
-
-```bash
-sudo ./auto-cpufreq-installer --remove
-sudo ./auto-cpufreq-installer --install
-sudo auto-cpufreq --install  # only if you want the daemon
-```
+The source installer can remove an installation even if its virtual environment no longer works (for example, after a distribution upgrades Python). If you intend to keep using auto-cpufreq, try `sudo auto-cpufreq --update` instead of removing it.
 
 The source installer preserves your auto-cpufreq configuration and does not uninstall distribution-provided dependencies. For source daemon installations that record previous power-service and Bluetooth settings, removal restores those changes after stopping the daemon. For older installations without a record, inspect the previous power services (for example, `systemctl status tuned.service tuned-ppd.service power-profiles-daemon.service` on systemd) and Bluetooth boot settings; only re-enable services that should be active on your system. Use the appropriate package manager to remove installations made with other installation methods.
 
@@ -919,6 +918,18 @@ peripheral = power_supply_name
 ```
 
 ## Troubleshooting
+
+### Recovering an older source installation
+
+Normally, `sudo auto-cpufreq --update` is sufficient. If an older source installation fails before its updater can run (for example, with `ModuleNotFoundError`), use the latest official release's source installer to replace it without first uninstalling the old daemon or environment. This is only for installations made with `auto-cpufreq-installer`, not native packages.
+
+Choose the exact tag of the latest stable release containing this installer from [GitHub Releases](https://github.com/AdnanHodzic/auto-cpufreq/releases), then run the following command, replacing `RELEASE_TAG` with that tag:
+
+```bash
+bash -c 'set -e; tag=RELEASE_TAG; dir=$(mktemp -d); trap '\''rm -rf -- "$dir"'\'' EXIT; git -C "$dir" init -q; git -C "$dir" fetch --no-tags --depth=1 https://github.com/AdnanHodzic/auto-cpufreq.git "refs/tags/$tag:refs/tags/$tag"; git -C "$dir" checkout -q --detach "refs/tags/$tag"; sudo bash "$dir/auto-cpufreq-installer" --install'
+```
+
+The installer checks ownership and preserves the existing daemon state where it can be identified. It does not require Python from the broken installation. If it reports a conflict with a custom or native installation, do not delete those files blindly; inspect the reported conflict first.
 
 **Q:** If after installing auto-cpufreq you're (still) experiencing:
 - high CPU temperatures
