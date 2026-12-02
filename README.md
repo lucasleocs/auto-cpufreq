@@ -684,7 +684,7 @@ If installed via Snap package, daemon status can be viewed as follows:
 
 ### Update - auto-cpufreq update
 
-For source installations, the updater checks the [latest published release](https://github.com/AdnanHodzic/auto-cpufreq/releases), clones that exact release tag, and installs it through [auto-cpufreq-installer](#auto-cpufreq-installer). If the [auto-cpufreq daemon](#install---auto-cpufreq-daemon) was installed, the updater removes and reinstalls it; otherwise the daemon remains uninstalled. The updater does not install the development `master` branch.
+For source installations, the updater checks the [latest published release](https://github.com/AdnanHodzic/auto-cpufreq/releases), clones that exact release tag, and installs it through [auto-cpufreq-installer](#auto-cpufreq-installer). If the [auto-cpufreq daemon](#install---auto-cpufreq-daemon) was installed, the updater downloads the release before removing and reinstalling the daemon; otherwise the daemon remains uninstalled. The updater does not install the development `master` branch.
 
 The installer builds and verifies the new release as a separate generation before selecting it through `/opt/auto-cpufreq/current`. Download, daemon removal, installation, and final command failures stop the updater without reporting success; a candidate that fails before activation does not replace the active generation.
 
@@ -703,6 +703,16 @@ The auto-cpufreq daemon and its service can be removed by running:
 This does, in part, the equivalent of `systemctl stop auto-cpufreq && systemctl disable auto-cpufreq`, but the above command should be used instead of using `systemctl`.
 
 Removing the daemon does not uninstall the source-installed CLI or GUI. To remove the complete source installation, run `sudo bash ./auto-cpufreq-installer --remove` from an auto-cpufreq source directory.
+
+The source installer can remove an installation even if its virtual environment no longer works (for example, after a distribution upgrades Python). From a current source checkout, run:
+
+```bash
+sudo ./auto-cpufreq-installer --remove
+sudo ./auto-cpufreq-installer --install
+sudo auto-cpufreq --install  # only if you want the daemon
+```
+
+The source installer preserves your auto-cpufreq configuration and does not uninstall distribution-provided dependencies. For source daemon installations that record previous power-service and Bluetooth settings, removal restores those changes after stopping the daemon. For older installations without a record, inspect the previous power services (for example, `systemctl status tuned.service tuned-ppd.service power-profiles-daemon.service` on systemd) and Bluetooth boot settings; only re-enable services that should be active on your system. Use the appropriate package manager to remove installations made with other installation methods.
 
 If removal fails, address the reported error and retry the same command. On s6, an unfinished removal must complete before reinstalling the daemon. If the error identifies unrecognized source-install remnants or a preserved s6 removal directory, inspect and preserve any custom files before removing those remnants; they are not treated as successful cleanup.
 
