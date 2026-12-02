@@ -5,7 +5,7 @@ release_dir="$(readlink -f /opt/auto-cpufreq/current)" || exit 1
 [ "$(dirname "$release_dir")" = /opt/auto-cpufreq/releases ] || exit 1
 venv_dir="$release_dir/venv"
 if [ ! -x "$venv_dir/bin/python" ] || [ ! -x "$venv_dir/bin/auto-cpufreq-gtk" ]; then
-    echo "auto-cpufreq GTK: source environment unavailable; reinstall auto-cpufreq." >&2
+    echo "auto-cpufreq GTK: source environment unavailable; run sudo auto-cpufreq --update to repair it." >&2
     exit 1
 fi
 exec "$venv_dir/bin/python" -I "$venv_dir/bin/auto-cpufreq-gtk" "$@"

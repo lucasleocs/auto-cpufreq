@@ -4,7 +4,6 @@ import os
 from pathlib import Path
 import shlex
 import subprocess
-import tempfile
 import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -58,10 +57,13 @@ acquire_operation_lock
         )
         return subprocess.run(["bash", "-c", command], capture_output=True, text=True, **kwargs)
 
+    def lock_args(self, fd):
+        return {"pass_fds": (fd,), "env": {**os.environ, "AUTO_CPUFREQ_LOCK_FD": str(fd)}}
+
     def test_shared_lock_allows_child_but_excludes_independent_installer(self):
         fd = self.acquire()
         try:
-            args = self.ns["_source_lock_args"](fd)
+            args = self.lock_args(fd)
             child = self.bash_lock(**args)
             self.assertEqual(child.returncode, 0, child.stdout + child.stderr)
             independent = self.bash_lock()
@@ -89,7 +91,7 @@ acquire_operation_lock
             for candidate in (other, independent):
                 with self.subTest(candidate=candidate):
                     self.assertNotEqual(self.bash_lock(
-                        **self.ns["_source_lock_args"](candidate)).returncode, 0)
+                        **self.lock_args(candidate)).returncode, 0)
             # An unrelated valid descriptor is not the source lock.
             with patch.dict(os.environ, AUTO_CPUFREQ_LOCK_FD=str(other)):
                 with self.assertRaises(PermissionError):
@@ -97,30 +99,6 @@ acquire_operation_lock
         finally:
             for descriptor in (other, independent, fd):
                 os.close(descriptor)
-
-    def test_older_download_is_rejected_before_daemon_changes(self):
-        fd = self.acquire()
-        try:
-            with tempfile.TemporaryDirectory() as directory:
-                before_install = Mock(return_value=True)
-                run = Mock(return_value=SimpleNamespace(returncode=0))
-                installer = Path(directory) / "auto-cpufreq-installer"
-                installer.write_text("#!/bin/bash\n")
-                self.ns.update(run=run, GITHUB="https://example.invalid/auto-cpufreq")
-                self.ns["Path"] = Path
-                update = self.ns["_install_update_from_staging"]
-                self.assertFalse(update(directory, "v3.2.1", before_install, fd))
-                before_install.assert_not_called()
-                self.assertEqual(run.call_count, 4)
-
-                installer.write_text("#!/bin/bash\n# auto-cpufreq-update-lock-v1\n")
-                self.assertTrue(update(directory, "v3.2.1", before_install, fd))
-                before_install.assert_called_once_with()
-                self.assertEqual(run.call_args.kwargs["pass_fds"], (fd,))
-                self.assertEqual(run.call_args.kwargs["env"]["AUTO_CPUFREQ_LOCK_FD"], str(fd))
-                self.assertNotEqual(self.bash_lock().returncode, 0)
-        finally:
-            os.close(fd)
 
     def test_live_process_recognition_excludes_own_and_unrelated_processes(self):
         path = self.fixture.install_root / "venv/bin"

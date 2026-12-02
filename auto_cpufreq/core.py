@@ -8,11 +8,9 @@ from stat import S_ISDIR, S_ISREG
 from math import isclose
 from pathlib import Path
 from pickle import dump, load
-from re import search
-from requests import get, exceptions
-from shutil import copy, rmtree
+from shutil import copy
 from subprocess import call, DEVNULL, getoutput, run
-from tempfile import mkdtemp, mkstemp
+from tempfile import mkstemp
 from time import sleep
 from warnings import filterwarnings
 
@@ -131,15 +129,6 @@ def app_version():
         try: print(get_formatted_version())
         except Exception as e: print(repr(e))
 
-def parse_version_output(output):
-    match = search(
-        r"(?m)^auto-cpufreq version:[ \t]*(0|[1-9]\d*)\."
-        r"(0|[1-9]\d*)\.(0|[1-9]\d*)"
-        r"(?: \(git: [^)\r\n]+\))?[ \t]*$",
-        output,
-    )
-    return None if match is None else ".".join(match.groups())
-
 def is_source_installation():
     package_file = SOURCE_PACKAGE_FILE
     # Identify even an old generation whose current link changed while this
@@ -152,126 +141,35 @@ def is_source_installation():
     relative = package_file.relative_to(releases).parts
     return len(relative) > 2 and relative[1] == "venv"
 
-def check_for_update():
-    # Return the exact published tag so the artifact installed below cannot
-    # drift from the release that was presented to the user. False means the
-    # active version is current; None means the check itself could not finish.
+def run_source_updater(*args, **kwargs):
+    # The CLI/GUI can also be invoked through their venv entry points. Use
+    # the same stable helper as the wrapper, without invoking an older wrapper
+    # that might have survived an interrupted migration.
+    updater = SOURCE_INSTALL_ROOT / "source-update.py"
+    for path, kind in ((SOURCE_INSTALL_ROOT.parent, S_ISDIR), (SOURCE_INSTALL_ROOT, S_ISDIR), (updater, S_ISREG)):
+        info = path.lstat()
+        if not kind(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+            raise PermissionError(f"Unsafe source updater path: {path}")
+    return run([sys.executable, "-I", "-S", str(updater), *args], **kwargs)
 
+
+def check_for_update():
+    # Return the exact published tag, False when current, or None on failure.
+    # The GTK worker performs only the helper's read-only version check.
     if not is_source_installation():
         print("The built-in updater is available only for auto-cpufreq source installations.")
         print("Update this installation through the package manager that provided it.")
         return None
-
-    # Specify the repository and package name
-    # IT IS IMPORTANT TO  THAT IF THE REPOSITORY STRUCTURE IS CHANGED, THE FOLLOWING FUNCTION NEEDS TO BE UPDATED ACCORDINGLY
-    # Fetch the latest release information from GitHub API
-    latest_release_url = GITHUB.replace("github.com", "api.github.com/repos") + "/releases/latest"
     try:
-        response = get(latest_release_url)
-        if response.status_code == 200: latest_release = response.json()
-        else:
-            message = response.json().get("message")
-            print("Error fetching recent release!")
-            if message is not None and message.startswith("API rate limit exceeded"):
-                print("GitHub Rate limit exceeded. Please try again later within 1 hour or use different network/VPN.")
-            else: print("Unexpected status code:", response.status_code)
-            return None
-    except (exceptions.ConnectionError, exceptions.Timeout,
-            exceptions.RequestException, exceptions.HTTPError):
-        print("Error Connecting to server!")
-        return None
-
-    latest_tag = latest_release.get("tag_name")
-    latest_match = search(
-        r"^v?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$",
-        latest_tag or "",
-    )
-    if latest_match is None:
-        print("Malformed release data!\nReinstall manually or open an issue on GitHub for help!")
-        return None
-
-    installed_match = search(
-        r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$",
-        get_literal_version("auto-cpufreq").partition("+")[0],
-    )
-    if installed_match is None:
-        print("Error retrieving current version!")
-        return None
-
-    latest_release_version = tuple(map(int, latest_match.groups()))
-    installed_release = tuple(map(int, installed_match.groups()))
-    installed_version = ".".join(installed_match.groups())
-    installed_version = "v" + installed_version
-    if latest_release_version <= installed_release:
-        print("auto-cpufreq is up to date")
-        return False
-
-    print(f"Updates are available,\nCurrent version: {installed_version}\nLatest version: {latest_tag}")
-    print("If installed, the auto-cpufreq daemon will be stopped and reinstalled during this update")
-    return latest_tag
-
-def _install_update_from_staging(source_dir, target_tag, before_install, lock_fd=None):
-    print(f"Cloning release {target_tag} to {source_dir}")
-    # A branch and a tag may share the same short name. Fetching the fully
-    # qualified tag ref prevents a branch from being installed by mistake.
-    git_commands = [
-        ["git", "init", "--quiet", source_dir],
-        ["git", "-C", source_dir, "remote", "add", "origin", GITHUB + ".git"],
-        [
-            "git", "-C", source_dir, "fetch", "--no-tags", "origin",
-            f"refs/tags/{target_tag}:refs/tags/{target_tag}",
-        ],
-        [
-            "git", "-C", source_dir, "checkout", "--detach", "--quiet",
-            f"refs/tags/{target_tag}^{{commit}}",
-        ],
-    ]
-    try: download_failed = any(run(command).returncode != 0 for command in git_commands)
+        result = run_source_updater("--check", capture_output=True, text=True)
     except OSError as error:
-        print(f"Failed to prepare auto-cpufreq release {target_tag}: {error}")
-        return False
-    if download_failed:
-        print(f"Failed to download auto-cpufreq release {target_tag}.")
-        return False
+        print(f"Source update check failed: {error}")
+        return None
+    if result.returncode != 0:
+        print(result.stderr)
+        return None
+    return result.stdout.strip() or False
 
-    print(f"Package cloned to directory {source_dir}")
-    if lock_fd is not None:
-        try:
-            installer_text = (Path(source_dir) / "auto-cpufreq-installer").read_text()
-        except OSError as error:
-            print(f"Failed to inspect the downloaded installer: {error}")
-            return False
-        if "# auto-cpufreq-update-lock-v1" not in installer_text.splitlines():
-            print("The downloaded release does not support locked updates. Update manually using its source installer.")
-            return False
-    if not before_install():
-        return False
-    try:
-        installer = run([
-            "bash", "./auto-cpufreq-installer", "--install",
-        ], cwd=source_dir, **_source_lock_args(lock_fd))
-    except OSError as error:
-        print(f"Failed to prepare auto-cpufreq release {target_tag}: {error}")
-        return False
-    if installer.returncode != 0:
-        print(f"Failed to install auto-cpufreq release {target_tag}.")
-        return False
-    return True
-
-def new_update(custom_dir, target_tag, before_install, lock_fd=None):
-    # The parent directory is user-selected, but the checkout itself must be
-    # updater-owned. A unique directory avoids deleting unrelated contents and
-    # prevents concurrent downloads from sharing a partially populated tree.
-    try: source_dir = mkdtemp(prefix="auto-cpufreq-", dir=custom_dir)
-    except OSError as error:
-        print(f"Failed to prepare auto-cpufreq release {target_tag}: {error}")
-        return False
-
-    try: return _install_update_from_staging(source_dir, target_tag, before_install, lock_fd)
-    finally:
-        try: rmtree(source_dir)
-        except OSError as error:
-            print(f"Warning: Failed to remove update staging directory {source_dir}: {error}")
 
 def get_literal_version(package_name):
     try:
@@ -404,13 +302,6 @@ def _source_script(name, *args):
     return call(["bash", str(SCRIPTS_DIR / name), *args])
 
 
-def _source_lock_args(fd):
-    if fd is None:
-        return {}
-    # Pass the locked open description, not a request to skip the lock.
-    return {"pass_fds": (fd,), "env": {**os.environ, "AUTO_CPUFREQ_LOCK_FD": str(fd)}}
-
-
 def source_live_is_running():
     # Legacy versions do not take the lock. Recognize their source entry point,
     # not arbitrary command lines containing auto-cpufreq or --live.
@@ -490,12 +381,61 @@ def _source_daemon_operation(install, lock_fd=None):
             os.close(fd)
 
 
-def _change_source_daemon(install):
+def _change_source_daemon(install, *, state="enabled-active", preserve_runtime=False,
+                          scripts_dir=None, template_share=None, disable_power=True):
+    # The installer already holds the source lock. It can use the verified
+    # candidate's management scripts for an older generation's templates
+    # during rollback, without importing the older generation's code.
+    source_script = _source_script
+    template_scripts = SCRIPTS_DIR
+    share_args = ()
+    state_args = ()
+    if scripts_dir is not None:
+        management_scripts = Path(scripts_dir)
+
+        def source_script(name, *args):
+            return call(["bash", str(management_scripts / name), *args])
+    if template_share is not None:
+        template_scripts = Path(template_share) / "scripts"
+        share_args = ("--share-dir", str(template_share))
+    daemon_states = ("enabled-active", "enabled-inactive", "disabled-active", "disabled-inactive")
+    if state not in daemon_states or (not disable_power and state != "disabled-inactive"):
+        raise ValueError("invalid source daemon state")
+    if preserve_runtime or state != "enabled-active":
+        state_args = ("--state", state)
+
+    intent = SOURCE_INSTALL_ROOT / ".daemon-intent"
+    try:
+        intent_stat = intent.lstat()
+    except FileNotFoundError:
+        has_intent = False
+    else:
+        if (not S_ISREG(intent_stat.st_mode) or intent_stat.st_uid != 0
+            or intent_stat.st_mode & 0o7777 != 0o600
+            or intent.read_bytes() not in tuple(f"{name}\n".encode() for name in (*daemon_states, "absent"))):
+            print(f"Error: refusing to modify an unexpected daemon state file: {intent}")
+            return 1
+        has_intent = True
+
+    def record_removal_intent():
+        # Keep explicit removal authoritative through interruptions or failed
+        # cleanup, even if a previous migration left an enabled intent.
+        fd, temporary = mkstemp(prefix=".daemon-intent.", dir=intent.parent)
+        try:
+            with os.fdopen(fd, "w") as stream:
+                stream.write("absent\n")
+            os.replace(temporary, intent)
+        finally:
+            Path(temporary).unlink(missing_ok=True)
+
+    if not install and has_intent:
+        record_removal_intent()
+
     # Validate the daemon scripts before touching power services or runtime files.
     helpers = {
-        Path("/usr/local/bin/auto-cpufreq-remove"): SCRIPTS_DIR / "auto-cpufreq-remove.sh",
-        Path("/usr/local/bin/auto-cpufreq-install"): SCRIPTS_DIR / "auto-cpufreq-install.sh",
-        Path("/usr/local/bin/cpufreqctl.auto-cpufreq"): SCRIPTS_DIR / "cpufreqctl.sh",
+        Path("/usr/local/bin/auto-cpufreq-remove"): template_scripts / "auto-cpufreq-remove.sh",
+        Path("/usr/local/bin/auto-cpufreq-install"): template_scripts / "auto-cpufreq-install.sh",
+        Path("/usr/local/bin/cpufreqctl.auto-cpufreq"): template_scripts / "cpufreqctl.sh",
     }
     marker = Path("/usr/local/bin/auto-cpufreq-remove")
     for path, template in helpers.items():
@@ -505,7 +445,7 @@ def _change_source_daemon(install):
             print(f"Error: refusing to modify an unmanaged helper: {path}")
             return 1
 
-    status = _source_script("auto-cpufreq-remove.sh", "--source", "--check")
+    status = source_script("auto-cpufreq-remove.sh", "--source", "--check")
     if status not in (0, 10):
         return status
     power_state = SOURCE_INSTALL_ROOT / ".power-state"
@@ -516,10 +456,10 @@ def _change_source_daemon(install):
     previous_stats = None
 
     if install:
-        if pending:
+        if pending or (has_intent and not preserve_runtime):
             print("Error: an existing or unfinished daemon installation was found. Run 'sudo auto-cpufreq --remove' first.")
             return 1
-        if _source_script("auto-cpufreq-install.sh", "--source", "--check"):
+        if source_script("auto-cpufreq-install.sh", "--source", "--check", *share_args):
             return 1
         for path in (auto_cpufreq_stats_path, governor_override_state, turbo_override_state):
             if path.is_symlink() or (path.exists() and not S_ISREG(path.stat().st_mode)):
@@ -545,18 +485,24 @@ def _change_source_daemon(install):
             finally:
                 Path(temporary).unlink(missing_ok=True)
         tlp_service_detect()
-        if not _source_script("auto-cpufreq-power-state.sh", "disable"):
-            if not _source_script("auto-cpufreq-install.sh", "--source"):
+        # An intentionally disabled, inactive legacy service may never have
+        # changed the host power settings. Do not introduce such changes during
+        # migration when its original deployment has no power-state journal.
+        if not disable_power or not source_script("auto-cpufreq-power-state.sh", "disable"):
+            if not source_script("auto-cpufreq-install.sh", "--source", *state_args, *share_args):
                 return 0
         print("Error: daemon deployment failed; attempting cleanup.")
     elif not pending:
+        intent.unlink(missing_ok=True)
         print("auto-cpufreq daemon is already removed.")
         return 0
+    elif not has_intent:
+        record_removal_intent()
 
     # Never restore competing daemons unless the owned service was stopped.
-    if _source_script("auto-cpufreq-remove.sh", "--source"):
+    if source_script("auto-cpufreq-remove.sh", "--source"):
         return 1
-    if _source_script("auto-cpufreq-power-state.sh", "restore"):
+    if (not install or disable_power) and source_script("auto-cpufreq-power-state.sh", "restore"):
         return 1
 
     for path in runtime_paths:
@@ -569,13 +515,16 @@ def _change_source_daemon(install):
             ):
                 path.write_bytes(previous_stats)
             continue
-        path.unlink(missing_ok=True)
+        if not preserve_runtime:
+            path.unlink(missing_ok=True)
     for path in reversed(helpers):
         if install and path in previous_helpers:
             if previous_helpers[path] != 0o755:
                 path.chmod(previous_helpers[path])
             continue
         path.unlink(missing_ok=True)
+    if not install:
+        intent.unlink(missing_ok=True)
     return 1 if install else 0
 
 

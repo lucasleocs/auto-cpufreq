@@ -27,6 +27,7 @@ class InstallerRecoveryTests(unittest.TestCase):
         self.bin = self.root / "bin"
         self.bin.mkdir()
         self.log = self.root / "operations"
+        self.service_state = self.root / "service-state"
         self.wrapper = self.bin / "auto-cpufreq"
         self.stats = self.root / "stats"
         self.desktop = self.root / "applications" / "auto-cpufreq-gtk.desktop"
@@ -73,7 +74,20 @@ update-desktop-database() {{ :; }}
         self.fake_init = self.checkout / "scripts" / "auto-cpufreq-remove.sh"
         self.fake_init.write_text(
             f"""echo "service $*" >> '{self.log}'
-if [ "$2" = --check ]; then exit "${{SERVICE_CHECK:-0}}"; fi
+if [ "$2" = --check ]; then
+    if [ "${{SERVICE_CHECK:-0}}" = 1 ]; then exit 1; fi
+    if [ -f '{self.service_state}' ]; then
+        [ "$(cat '{self.service_state}')" = absent ] && exit 0 || exit 10
+    fi
+    if [ "${{SERVICE_STATE:-absent}}" != absent ]; then exit 10; fi
+    exit "${{SERVICE_CHECK:-0}}"
+fi
+if [ "$2" = --state ] || [ "$2" = --health ]; then
+    if [ "${{SERVICE_CHECK:-0}}" = 1 ]; then exit 1; fi
+    if [ -f '{self.service_state}' ]; then cat '{self.service_state}'; else printf '%s\n' "${{SERVICE_STATE:-absent}}"; fi
+    exit 0
+fi
+if [ "${{SERVICE_REMOVE:-0}}" = 0 ]; then printf 'absent\n' > '{self.service_state}'; fi
 exit "${{SERVICE_REMOVE:-0}}"
 """
         )
@@ -246,13 +260,182 @@ exit "${{POWER_RESTORE:-0}}"
         self.assertEqual(self.call("tool_remove", SERVICE_CHECK="10").returncode, 0)
         self.assertEqual(self.call("tool_remove").returncode, 0)
 
-    def test_install_rejects_unmarked_owned_service_before_package_manager(self):
+    def mock_build(self):
+        # Exercise real transaction/ownership/link/publication logic while
+        # replacing only operations that need root, distro packages or a venv.
+        return f"""
+prepare_source_release() {{
+    echo build >> '{self.log}'
+    [ "${{BUILD_FAIL:-0}}" = 0 ] || return 1
+    ensure_install_layout || return 1
+    PREPARED_RELEASE=$(mktemp -d "$RELEASES_PATH/abcdef012345.XXXXXXXX") || return 1
+    mkdir -p "$PREPARED_RELEASE/venv/bin" "$PREPARED_RELEASE/share"
+    cp -r "$SOURCE_ROOT/scripts" "$SOURCE_ROOT/images" "$PREPARED_RELEASE/share/"
+    printf '3.2.0\n' > "$PREPARED_RELEASE/version"
+    printf 'abcdef012345%028d\n' 0 > "$PREPARED_RELEASE/revision"
+    printf 'v3.2.0\n' > "$PREPARED_RELEASE/release-tag"
+    for exe in python auto-cpufreq auto-cpufreq-gtk; do
+        printf '#!/bin/sh\necho 3.2.0\n' > "$PREPARED_RELEASE/venv/bin/$exe"
+        chmod 755 "$PREPARED_RELEASE/venv/bin/$exe"
+    done
+    touch "$PREPARED_RELEASE/.complete"
+}}
+verify_release_runtime() {{
+    [ "$1" != '{self.release}/venv' ] || [ "${{OLD_HEALTHY:-0}}" = 1 ]
+}}
+verify_command_version() {{ return "${{VERIFY_FAIL:-0}}"; }}
+# The service-state unit tests exercise this boundary with a fake systemd.
+deploy_daemon_state() {{
+    [ "$1" != absent ] || return 0
+    echo "deploy $*" >> '{self.log}'
+    case "$*" in
+        *'{self.release}'*) [ "${{ROLLBACK_DEPLOY_FAIL:-0}}" = 0 ] || return 1;;
+        *) [ "${{DEPLOY_FAIL:-0}}" = 0 ] || return 1;;
+    esac
+    printf '%s\n' "$1" > '{self.service_state}'
+    return 0
+}}
+"""
+
+    def install_with_mock_build(self, **env):
+        return self.call(self.mock_build() + "\ntool_install", **env)
+
+    def test_install_rejects_unmanaged_service_before_package_manager(self):
         self.prepare_broken_source()
         Path(str(self.wrapper) + "-remove").unlink()
-        result = self.call("tool_install", SERVICE_CHECK="10")
+        result = self.install_with_mock_build(SERVICE_CHECK="1")
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("daemon is still installed", result.stdout)
+        self.assertNotIn("build", self.log.read_text())
         self.assertTrue(self.wrapper.exists())
+
+    def test_candidate_failure_never_stops_the_previous_daemon(self):
+        self.prepare_broken_source()
+        result = self.install_with_mock_build(SERVICE_STATE="enabled-active", BUILD_FAIL="1")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual((self.install / "current").resolve(), self.release)
+        operations = self.log.read_text().splitlines()
+        self.assertIn("build", operations)
+        self.assertNotIn("service --source", operations)
+
+    def test_broken_source_daemon_is_migrated_without_old_python(self):
+        self.prepare_broken_source()
+        override = self.install / "override.pickle"
+        override.write_bytes(b"override")
+        result = self.install_with_mock_build(SERVICE_STATE="enabled-active")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotEqual((self.install / "current").resolve(), self.release)
+        self.assertTrue(self.release.exists())
+        self.assertEqual((self.install / "previous").resolve(), self.release)
+        self.assertEqual(override.read_bytes(), b"override")
+        self.assertEqual(self.stats.read_text(), "runtime")
+        self.assertFalse((self.install / ".daemon-intent").exists())
+        operations = self.log.read_text().splitlines()
+        self.assertLess(operations.index("build"), operations.index("service --source"))
+        self.assertTrue(any(op.startswith("deploy ") and "enabled-active" in op for op in operations))
+        self.assertNotIn("CLI_EXECUTED", operations)
+
+    def test_removed_daemon_remains_removed_after_replacement(self):
+        self.prepare_broken_source()
+        Path(str(self.wrapper) + "-remove").unlink()
+        result = self.install_with_mock_build(SERVICE_STATE="absent")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotIn("deploy ", self.log.read_text())
+        self.assertFalse((self.install / ".daemon-intent").exists())
+
+    def test_interrupted_deployment_can_be_retried(self):
+        self.prepare_broken_source()
+        (self.install / ".daemon-intent").write_text("enabled-active\n")
+        (self.install / ".daemon-intent").chmod(0o600)
+        result = self.install_with_mock_build(SERVICE_STATE="absent")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue(any(op.startswith("deploy ") and "enabled-active" in op
+                            for op in self.log.read_text().splitlines()))
+        self.assertFalse((self.install / ".daemon-intent").exists())
+
+    def test_explicit_removal_intent_prevents_resurrection(self):
+        self.prepare_broken_source()
+        (self.install / ".daemon-intent").write_text("absent\n")
+        (self.install / ".daemon-intent").chmod(0o600)
+        result = self.install_with_mock_build(SERVICE_STATE="enabled-active")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotIn("deploy ", self.log.read_text())
+        self.assertFalse((self.install / ".daemon-intent").exists())
+
+
+    def test_failed_daemon_deployment_keeps_useful_cli_and_retry_intent(self):
+        self.prepare_broken_source()
+        failed = self.install_with_mock_build(SERVICE_STATE="enabled-active", DEPLOY_FAIL="1")
+        self.assertNotEqual(failed.returncode, 0, failed.stdout + failed.stderr)
+        self.assertNotEqual((self.install / "current").resolve(), self.release)
+        self.assertEqual((self.install / ".daemon-intent").read_text(), "enabled-active\n")
+        self.assertTrue((self.install / "source-update.py").is_file())
+        retry = self.install_with_mock_build()
+        self.assertEqual(retry.returncode, 0, retry.stdout + retry.stderr)
+        self.assertFalse((self.install / ".daemon-intent").exists())
+        self.assertEqual(self.service_state.read_text().strip(), "enabled-active")
+
+    def test_legacy_venv_and_failed_daemon_are_replaced_without_uninstall(self):
+        self.prepare_broken_source()
+        (self.install / "current").unlink()
+        (self.release / "venv").rename(self.install / "venv")
+        (self.release / "share").rename(self.share)
+        self.release.rmdir()
+        result = self.install_with_mock_build(SERVICE_STATE="enabled-active")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertFalse((self.install / "venv").exists())
+        self.assertTrue((self.install / "current").is_dir())
+        self.assertEqual(self.service_state.read_text().strip(), "enabled-active")
+        self.assertNotIn("CLI_EXECUTED", self.log.read_text())
+
+    def test_failed_stop_keeps_old_current_and_intent(self):
+        self.prepare_broken_source()
+        result = self.install_with_mock_build(SERVICE_STATE="enabled-active", SERVICE_REMOVE="1")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual((self.install / "current").resolve(), self.release)
+        self.assertEqual((self.install / ".daemon-intent").read_text(), "enabled-active\n")
+        self.assertNotIn("deploy ", self.log.read_text())
+
+    def test_failed_deploy_restores_usable_previous_release(self):
+        self.prepare_broken_source()
+        for executable in ("python", "auto-cpufreq", "auto-cpufreq-gtk"):
+            path = self.release / "venv" / "bin" / executable
+            path.write_text("#!/bin/sh\necho 3.2.0\n")
+            path.chmod(0o755)
+        result = self.install_with_mock_build(SERVICE_STATE="enabled-active", OLD_HEALTHY="1", DEPLOY_FAIL="1")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual((self.install / "current").resolve(), self.release)
+        self.assertEqual(self.service_state.read_text().strip(), "enabled-active")
+        self.assertFalse((self.install / ".daemon-intent").exists())
+        self.assertIn("previous usable release", result.stdout)
+
+    def test_candidate_metadata_requires_requested_exact_release_tag(self):
+        self.release.mkdir(parents=True)
+        subprocess.run(["git", "init", "-q", str(self.checkout)], check=True)
+        subprocess.run(["git", "-C", str(self.checkout), "-c", "user.name=Test",
+                        "-c", "user.email=test@example.invalid", "commit", "-q",
+                        "--allow-empty", "-m", "test release"], check=True)
+        subprocess.run(["git", "-C", str(self.checkout), "tag", "v3.2.0"], check=True)
+        cmd = f'record_release_version "{self.release}" "3.2.0+0123456"'
+        rejected = self.call(cmd, AUTO_CPUFREQ_UPDATE_VERSION="3.3.0")
+        self.assertNotEqual(rejected.returncode, 0, rejected.stdout + rejected.stderr)
+        self.assertFalse((self.release / "version").exists())
+        accepted = self.call(cmd, AUTO_CPUFREQ_UPDATE_VERSION="3.2.0")
+        self.assertEqual(accepted.returncode, 0, accepted.stdout + accepted.stderr)
+        self.assertEqual((self.release / "version").read_text(), "3.2.0\n")
+        self.assertEqual((self.release / "release-tag").read_text(), "v3.2.0\n")
+
+    def test_only_current_and_previous_complete_generations_remain(self):
+        self.prepare_broken_source()
+        Path(str(self.wrapper) + "-remove").unlink()
+        for _ in range(3):
+            result = self.install_with_mock_build()
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        active = (self.install / "current").resolve()
+        previous = (self.install / "previous").resolve()
+        self.assertNotEqual(active, previous)
+        complete = {path for path in (self.install / "releases").iterdir()
+                    if (path / ".complete").exists()}
+        self.assertEqual(complete, {active, previous})
 
 
 if __name__ == "__main__":

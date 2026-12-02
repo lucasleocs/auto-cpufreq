@@ -26,7 +26,7 @@ class SourceSystemdTests(unittest.TestCase):
         self.scripts = self.root / "checkout/scripts"
         self.scripts.mkdir(parents=True)
         self.mapping = {p: str(self.root / p.lstrip("/")) for p in (
-            "/etc/systemd/system", "/usr/lib/systemd/system",
+            "/etc/systemd/system", "/usr/lib/systemd/system", "/run/systemd/system",
             "/lib/systemd/system", "/opt/auto-cpufreq",
             "/usr/local/share/auto-cpufreq",
             "/etc/os-release", "/etc/s6", "/etc/dinit.d", "/etc/init.d", "/etc/runlevels",
@@ -46,6 +46,7 @@ class SourceSystemdTests(unittest.TestCase):
         for name, command in (
             ("ps", 'echo "${TEST_INIT:-systemd}"'), ("tput", "echo 80"), ("sleep", ":"),
             ("sv", 'echo "$1" >> "$TEST_LOG"; [ "$1" != status ]'),
+            ("rc-update", '[[ "$1" = show ]]'),
             ("s6-db-reload", 'echo s6-db-reload >> "$TEST_LOG"; [ "${TEST_RELOAD_FAIL:-0}" = 0 ]'),
         ):
             path = self.bin / name
@@ -57,7 +58,8 @@ class SourceSystemdTests(unittest.TestCase):
             "active": "inactive", "dropins": "", "fragment": "",
             "pid": "0", "fail_stop": False, "fail_reload": False,
             "load_override": "", "show_missing_status": 0,
-            "fail_start": False, "fake_stop": False,
+            "fail_start": False, "fake_stop": False, "unit_file_override": "",
+            "start_limit": False, "sub_state": "",
         }
         manager = self.bin / "systemctl"
         manager.write_text(f"#!{sys.executable}\n" + r'''
@@ -84,6 +86,8 @@ if command == "show":
         print("FragmentPath=" + (state["fragment"] or (str(unit) if unit.exists() else "")))
         print("DropInPaths=" + state["dropins"])
         print("ActiveState=" + state["active"])
+        print("SubState=" + state["sub_state"])
+        print("UnitFileState=" + (state["unit_file_override"] or ("enabled" if wants.is_symlink() else "disabled" if unit.exists() else "")))
         if load == "not-found":
             sys.exit(state["show_missing_status"])
 elif command == "stop":
@@ -100,8 +104,14 @@ elif command == "daemon-reload":
         state["fragment"] = ""
 elif command == "enable":
     wants.symlink_to(unit)
+elif command == "reset-failed":
+    if state["active"] == "inactive":
+        sys.exit(1)  # an inactive unit can be garbage collected
+    if state["active"] == "failed":
+        state.update(active="inactive", pid="0")
+    state["start_limit"] = False
 elif command == "start":
-    if not state["fail_start"]:
+    if not (state["fail_start"] or state["start_limit"]):
         state.update(active="active", pid="1234")
     else:
         state.update(active="failed", pid="0")
@@ -166,6 +176,91 @@ WantedBy=multi-user.target
 
     def test_absent_service_check(self):
         self.assert_checked_without_mutation(self.remove("--check"), 0)
+
+    def test_service_state_is_read_only(self):
+        result = self.remove("--state")
+        self.assert_checked_without_mutation(result, 0)
+        self.assertEqual(result.stdout, "absent\n")
+        self.old_unit("/opt/auto-cpufreq")
+        for enabled in (False, True):
+            if enabled:
+                self.wants.symlink_to(self.unit)
+            for active in ("active", "inactive", "failed"):
+                self.state.update(active=active)
+                self.save_state()
+                result = self.remove("--state")
+                self.assert_checked_without_mutation(result, 0)
+                desired_active = active == "active" or (enabled and active == "failed")
+                expected = ("enabled" if enabled else "disabled") + ("-active" if desired_active else "-inactive")
+                self.assertEqual(result.stdout, expected + "\n")
+        self.state["unit_file_override"] = "enabled-runtime"
+        self.save_state()
+        result = self.remove("--state")
+        self.assert_checked_without_mutation(result, 1)
+        self.assertEqual(result.stdout, "")
+        self.assert_checked_without_mutation(self.remove("--check"), 1)
+
+    def test_health_distinguishes_failed_from_intentionally_inactive(self):
+        self.old_unit("/opt/auto-cpufreq")
+        self.wants.symlink_to(self.unit)
+        self.assertEqual(self.remove("--health").stdout, "enabled-inactive\n")
+        for active, sub_state in (("failed", ""), ("activating", "auto-restart")):
+            self.state.update(active=active, sub_state=sub_state)
+            self.save_state()
+            self.assertEqual(self.remove("--state").stdout, "enabled-active\n")
+            result = self.remove("--health")
+            self.assert_checked_without_mutation(result, 1)
+            self.assertEqual(result.stdout, "")
+        self.wants.unlink()
+        self.state.update(active="failed", sub_state="")
+        self.save_state()
+        self.assertEqual(self.remove("--state").stdout, "disabled-inactive\n")
+        self.assert_checked_without_mutation(self.remove("--health"), 1)
+
+    def test_custom_enablement_refused_even_during_partial_cleanup(self):
+        self.old_unit("/opt/auto-cpufreq")
+        for root in (self.unit.parent, self.root / "run/systemd/system"):
+            target = root / "custom.target.wants/auto-cpufreq.service"
+            target.parent.mkdir(parents=True)
+            target.symlink_to(self.unit)
+            self.assert_checked_without_mutation(self.remove("--check"), 1)
+            self.assert_checked_without_mutation(self.remove(), 1)
+            self.assertTrue(target.is_symlink())
+            self.assertTrue(self.unit.exists())
+            target.unlink()
+
+    def test_install_preserves_state(self):
+        share = Path(self.mapping["/opt/auto-cpufreq"]) / "releases/test/share"
+        shutil.copytree(self.scripts, share / "scripts")
+        (share / "scripts/auto-cpufreq-remove.sh").write_text("exit 99\n")
+        for enabled in (False, True):
+            for active in (False, True):
+                self.log_path.unlink(missing_ok=True)
+                state = ("enabled" if enabled else "disabled") + ("-active" if active else "-inactive")
+                result = self.install("--state", state, "--share-dir", str(share))
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(self.wants.is_symlink(), enabled)
+                self.assertEqual(self.state["active"], "active" if active else "inactive")
+                self.assertEqual("enable" in self.commands(), enabled)
+                self.assertEqual("start" in self.commands(), active)
+                self.assertNotIn("reset-failed", self.commands())
+                self.assertEqual(self.remove().returncode, 0)
+
+    def test_failed_daemon_start_limit_reset_before_removal(self):
+        share = Path(self.mapping["/opt/auto-cpufreq"]) / "releases/test/share"
+        shutil.copytree(self.scripts, share / "scripts")
+        self.old_unit("/opt/auto-cpufreq")
+        self.wants.symlink_to(self.unit)
+        self.state.update(active="failed", start_limit=True)
+        self.save_state()
+        result = self.remove("--state")
+        self.assertEqual(result.stdout, "enabled-active\n")
+        self.assertNotIn("reset-failed", self.commands())
+        self.assertEqual(self.remove().returncode, 0)
+        self.assertLess(self.commands().index("reset-failed"), self.commands().index("stop"))
+        result = self.install("--state", "enabled-active", "--share-dir", str(share))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.state["active"], "active")
 
     def test_absent_service_with_nonzero_status(self):
         self.state["show_missing_status"] = 4
@@ -295,6 +390,84 @@ WantedBy=multi-user.target
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertFalse(pending.exists())
         self.assertEqual(self.remove("--check").returncode, 0)
+
+    def test_other_init_state_queries_fail_safe(self):
+        def mock_command(name, body):
+            path = self.bin / name
+            path.write_text("#!/bin/bash\n" + body + "\n")
+            path.chmod(0o755)
+
+        # OpenRC keeps runlevel membership independent of the runtime status.
+        self.env["TEST_INIT"] = "init"
+        service = self.root / "etc/init.d/auto-cpufreq"
+        service.parent.mkdir(parents=True)
+        shutil.copyfile(self.scripts / "auto-cpufreq-openrc", service)
+        link = self.root / "etc/runlevels/default/auto-cpufreq"
+        link.parent.mkdir(parents=True)
+        link.symlink_to(service)
+        mock_command("rc-update", '[[ "$1" = show ]] && echo "auto-cpufreq | default"')
+        mock_command("rc-service", '[[ "$2" = status ]] && exit 3; exit 1')
+        self.assertEqual(self.remove("--state").stdout, "enabled-inactive\n")
+        mock_command("rc-service", '[[ "$2" = status ]] && exit 32; exit 1')
+        self.assertEqual(self.remove("--state").stdout, "enabled-active\n")
+        self.assertEqual(self.remove("--health").returncode, 1)
+        link.rename(link.with_name("auto-cpufreq-preserved"))
+        custom_link = link.parent.parent / "boot/auto-cpufreq"
+        custom_link.parent.mkdir()
+        custom_link.symlink_to(service)
+        self.assertEqual(self.remove("--state").returncode, 1)
+        self.assertEqual(self.remove("--check").returncode, 1)
+        self.assertTrue(custom_link.is_symlink())
+
+        # dinit's enable operation also starts the service. Refuse to
+        # reconstruct an explicitly stopped, enabled service by starting it.
+        self.env["TEST_INIT"] = "dinit"
+        service = self.root / "etc/dinit.d/auto-cpufreq"
+        service.parent.mkdir()
+        shutil.copyfile(self.scripts / "auto-cpufreq-dinit", service)
+        mock_command("dinitctl", '[[ "$1" = list ]] && echo "[     {-}] auto-cpufreq"')
+        self.assertEqual(self.remove("--state").stdout, "disabled-inactive\n")
+        link = service.parent / "boot.d/auto-cpufreq"
+        link.parent.mkdir()
+        link.symlink_to(service)
+        self.assertEqual(self.remove("--state").returncode, 1)
+        mock_command("dinitctl", '[[ "$1" = list ]] && echo "[{+}     ] auto-cpufreq"')
+        self.assertEqual(self.remove("--health").stdout, "enabled-active\n")
+        mock_command("dinitctl", '[[ "$1" = list ]] && echo "[     {X}] auto-cpufreq"')
+        self.assertEqual(self.remove("--state").stdout, "enabled-active\n")
+        self.assertEqual(self.remove("--health").returncode, 1)
+
+        # Runit starts on supervisor link creation. A currently stopped
+        # enabled service is different from one trying (and failing) to run.
+        self.env["TEST_INIT"] = "runit"
+        (self.root / "etc/os-release").write_text("ID=void\n")
+        service = self.root / "etc/sv/auto-cpufreq"
+        service.mkdir(parents=True)
+        shutil.copyfile(self.scripts / "auto-cpufreq-runit", service / "run")
+        self.assertEqual(self.remove("--state").stdout, "disabled-inactive\n")
+        link = self.root / "var/service/auto-cpufreq"
+        link.parent.mkdir(parents=True)
+        link.symlink_to(service)
+        mock_command("sv", '[[ "$1" = status ]] && echo "down: auto-cpufreq: 1s, normally up"')
+        self.assertEqual(self.remove("--state").returncode, 1)
+        mock_command("sv", '[[ "$1" = status ]] && echo "down: auto-cpufreq: 1s, normally up, want up"')
+        self.assertEqual(self.remove("--state").stdout, "enabled-active\n")
+        self.assertEqual(self.remove("--health").returncode, 1)
+
+        # s6 tracks the desired active set separately from the boot bundle.
+        self.env["TEST_INIT"] = "s6-svscan"
+        service = self.root / "etc/s6/sv/auto-cpufreq"
+        shutil.copytree(self.scripts / "auto-cpufreq-s6", service)
+        mock_command("s6-rc", '[[ "$*" = "-a list" ]] && echo auto-cpufreq')
+        self.assertEqual(self.remove("--state").stdout, "disabled-active\n")
+        entry = self.root / "etc/s6/adminsv/default/contents.d/auto-cpufreq"
+        entry.parent.mkdir(parents=True)
+        entry.touch()
+        mock_command("s6-rc", '[[ "$*" = "-a list" ]]')
+        self.assertEqual(self.remove("--state").stdout, "enabled-inactive\n")
+        entry.write_text("custom")
+        self.assertEqual(self.remove("--state").returncode, 1)
+        self.assertEqual(self.remove("--check").returncode, 1)
 
     def test_other_init_systems_refuse_modified_definitions(self):
         for init, location, template in (

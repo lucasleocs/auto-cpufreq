@@ -11,7 +11,7 @@ from subprocess import run
 from auto_cpufreq.battery_scripts.battery import *
 from auto_cpufreq.config.config import config as conf, find_config_file
 from auto_cpufreq.core import *
-from auto_cpufreq.core import _source_daemon_operation, _source_lock_args, _source_script
+from auto_cpufreq.core import _source_script
 from auto_cpufreq.globals import GITHUB, IS_INSTALLED_WITH_AUR, IS_INSTALLED_WITH_SNAP
 from auto_cpufreq.modules.platform_profile import platform_profile
 from auto_cpufreq.modules.system_info import (
@@ -245,79 +245,23 @@ def main(monitor, live, daemon, install, update, remove, force, turbo, config, s
             deploy_complete_msg()
         elif update:
             root_check()
-            custom_dir = "/opt/auto-cpufreq/source"
-            for arg in sys.argv:
-                if arg.startswith("--update="):
-                    custom_dir = arg.split("=")[1]
-                    sys.argv.remove(arg)
-
-            if "--update" in sys.argv:
-                update = True
-                sys.argv.remove("--update")
-                if len(sys.argv) == 2: custom_dir = sys.argv[1] 
-
             if IS_INSTALLED_WITH_SNAP:
                 print("Detected auto-cpufreq was installed using snap")
-                # refresh snap directly using this command
-                # path wont work in this case
-
                 print("Please update using snap package manager, i.e: `sudo snap refresh auto-cpufreq`.")
-                #check for AUR 
-            elif IS_INSTALLED_WITH_AUR: print("Arch-based distribution with AUR support detected. Please refresh auto-cpufreq using your AUR helper.")
+            elif IS_INSTALLED_WITH_AUR:
+                print("Arch-based distribution with AUR support detected. Please refresh auto-cpufreq using your AUR helper.")
+            elif not is_source_installation():
+                check_for_update()
+                sys.exit(1)
             else:
-                target_tag = check_for_update()
-                if target_tag is None: sys.exit(1)
-                if target_tag is False: return
-                ans = input("Do you want to update auto-cpufreq to the latest release? [Y/n]: ").strip().lower()
-                if ans in ['', 'y', 'yes']:
-                    lock_fd = _lock_source_command()
-                    os.makedirs(custom_dir, exist_ok=True)
-                    daemon_was_installed = False
-
-                    def prepare_update():
-                        nonlocal daemon_was_installed
-                        # Download first; a network failure must not stop the daemon.
-                        status = _source_script("auto-cpufreq-remove.sh", "--source", "--check")
-                        if status not in (0, 10):
-                            return False
-                        existing = status == 10 or os.path.lexists("/usr/local/bin/auto-cpufreq-remove") \
-                            or os.path.lexists(SOURCE_INSTALL_ROOT / ".power-state")
-                        if existing:
-                            result = _source_daemon_operation(False, lock_fd) if lock_fd is not None else remove_daemon()
-                            if result != 0:
-                                print("The existing auto-cpufreq daemon could not be removed; update aborted.")
-                                return False
-                            daemon_was_installed = True
-                            remove_complete_msg()
-                        return True
-
-                    if not new_update(custom_dir, target_tag, prepare_update, lock_fd):
-                        if daemon_was_installed:
-                            print("Update failed. Reinstalling the daemon from the active source generation.")
-                            daemon_restore = run(["/usr/local/bin/auto-cpufreq", "--install"],
-                                                 **_source_lock_args(lock_fd))
-                            if daemon_restore.returncode != 0:
-                                print("The daemon could not be restored automatically; run `sudo auto-cpufreq --install` after resolving the reported error.")
-                        sys.exit(1)
-                    if daemon_was_installed:
-                        print("enabling daemon")
-                        daemon_install = run(["/usr/local/bin/auto-cpufreq", "--install"],
-                                             **_source_lock_args(lock_fd))
-                        if daemon_install.returncode != 0:
-                            print("The source release was updated, but the daemon could not be installed.")
-                            sys.exit(1)
-                    version_result = run(
-                        ["/usr/local/bin/auto-cpufreq", "--version"],
-                        capture_output=True,
-                        text=True,
-                    )
-                    installed_version = parse_version_output(version_result.stdout)
-                    if version_result.returncode != 0 or installed_version is None \
-                        or installed_version != target_tag.removeprefix("v"):
-                        print("The updated auto-cpufreq command did not report the selected release.")
-                        sys.exit(1)
-                    print(f"auto-cpufreq is installed with the latest release ({target_tag})")
-                else: print("Aborted")
+                args = ["--update"]
+                if update != "--update":
+                    args.append(update)
+                try:
+                    sys.exit(run_source_updater(*args).returncode)
+                except OSError as error:
+                    print(f"Source update failed: {error}. See the source installation recovery instructions in the README.")
+                    sys.exit(1)
         elif remove:
             root_check()
             if IS_INSTALLED_WITH_SNAP:

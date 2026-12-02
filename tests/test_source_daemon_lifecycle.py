@@ -7,15 +7,14 @@ import tempfile
 import unittest
 from fcntl import LOCK_EX, LOCK_NB, flock
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 
 CORE = Path(__file__).resolve().parents[1] / "auto_cpufreq/core.py"
 FUNCTIONS = {
     "_change_source_daemon", "_source_daemon_operation",
-    "is_source_installation", "_install_update_from_staging", "new_update",
-    "acquire_source_operation_lock", "_source_lock_args",
+    "is_source_installation",
+    "acquire_source_operation_lock",
 }
 
 
@@ -54,6 +53,7 @@ class SourceDaemonTests(unittest.TestCase):
         self.override = self.install_root / "override.pickle"
         self.turbo_override = self.install_root / "turbo-override.pickle"
         self.state = self.install_root / ".power-state"
+        self.intent = self.install_root / ".daemon-intent"
         self.calls = []
         self.failures = {}
         self.change = core_functions(
@@ -101,7 +101,8 @@ class SourceDaemonTests(unittest.TestCase):
         if name == "auto-cpufreq-power-state.sh" and args == ("disable",):
             self.state.mkdir(exist_ok=True)
         elif name == "auto-cpufreq-power-state.sh" and args == ("restore",) and not status:
-            self.state.rmdir()
+            if self.state.exists():
+                self.state.rmdir()
         return status
 
     def assert_helpers(self, present):
@@ -197,6 +198,108 @@ class SourceDaemonTests(unittest.TestCase):
         self.assert_helpers(False)
         self.assertEqual(self.calls, [("auto-cpufreq-remove.sh", "--source", "--check")])
 
+    def write_intent(self, state):
+        self.intent.write_text(f"{state}\n")
+        self.intent.chmod(0o600)
+
+    def test_migration_deploy_preserves_requested_daemon_state(self):
+        for state in ("enabled-active", "enabled-inactive", "disabled-active", "disabled-inactive"):
+            with self.subTest(state=state):
+                self.write_intent(state)
+                self.assertEqual(self.change["_change_source_daemon"](
+                    True, state=state, preserve_runtime=True), 0)
+                self.assertEqual(self.calls[-1], ("auto-cpufreq-install.sh", "--source", "--state", state))
+                self.assertEqual(self.intent.read_text(), f"{state}\n")
+                self.assertEqual(self.change["_change_source_daemon"](False), 0)
+                self.assertFalse(self.intent.exists())
+
+    def test_disabled_inactive_legacy_daemon_does_not_mask_power_services(self):
+        self.write_intent("disabled-inactive")
+        self.assertEqual(self.change["_change_source_daemon"](
+            True, state="disabled-inactive", preserve_runtime=True, disable_power=False), 0)
+        self.assertFalse(self.state.exists())
+        self.assertNotIn(("auto-cpufreq-power-state.sh", "disable"), self.calls)
+        self.assertEqual(self.calls[-1], ("auto-cpufreq-install.sh", "--source", "--state", "disabled-inactive"))
+        self.assertEqual(self.change["_change_source_daemon"](False), 0)
+        self.assertFalse(self.intent.exists())
+        self.assert_helpers(False)
+
+    def test_failed_migration_preserves_runtime_and_intent(self):
+        self.write_intent("enabled-active")
+        self.override.write_text("previous override")
+        self.stats.write_text("previous stats")
+        source_script = self.source_script
+
+        def fail_after_start(name, *args):
+            if (name, *args) == ("auto-cpufreq-install.sh", "--source", "--state", "enabled-active"):
+                self.stats.write_text("failed daemon output")
+                return 1
+            return source_script(name, *args)
+
+        self.change["_source_script"] = fail_after_start
+        self.assertEqual(self.change["_change_source_daemon"](True, preserve_runtime=True), 1)
+        self.assertEqual(self.override.read_text(), "previous override")
+        self.assertEqual(self.stats.read_text(), "previous stats")
+        self.assertEqual(self.intent.read_text(), "enabled-active\n")
+        self.assert_helpers(False)
+        self.assertFalse(self.state.exists())
+
+    def test_rollback_uses_candidate_management_scripts_and_old_templates(self):
+        old_share = self.root / "old-share"
+        old_scripts = old_share / "scripts"
+        shutil.copytree(self.scripts, old_scripts)
+        (old_scripts / "auto-cpufreq-remove.sh").write_text("old remove helper")
+        self.write_intent("enabled-active")
+        calls = Mock(return_value=0)
+        self.change["call"] = calls
+        self.assertEqual(self.change["_change_source_daemon"](
+            True, state="enabled-active", preserve_runtime=True, scripts_dir=self.scripts,
+            template_share=old_share), 0)
+        self.assertEqual((self.public / "auto-cpufreq-remove").read_text(), "old remove helper")
+        for args, _ in calls.call_args_list:
+            self.assertEqual(Path(args[0][1]).parent, self.scripts)
+        self.assertEqual(calls.call_args.args[0][2:], ["--source", "--state", "enabled-active", "--share-dir", str(old_share)])
+
+    def test_explicit_removal_cancels_pending_intent_even_if_service_absent(self):
+        self.write_intent("enabled-active")
+        self.assertEqual(self.change["_change_source_daemon"](False), 0)
+        self.assertFalse(self.intent.exists())
+        self.assert_helpers(False)
+        self.assertEqual(self.calls, [("auto-cpufreq-remove.sh", "--source", "--check")])
+
+    def test_failed_explicit_remove_leaves_absent_intent_for_next_retry(self):
+        self.assertEqual(self.change["_change_source_daemon"](True), 0)
+        self.write_intent("enabled-active")
+        self.failures[("auto-cpufreq-remove.sh", "--source")] = 1
+        self.assertNotEqual(self.change["_change_source_daemon"](False), 0)
+        self.assertEqual(self.intent.read_text(), "absent\n")
+        self.assertEqual(stat.S_IMODE(self.intent.stat().st_mode), 0o600)
+        self.assert_helpers(True)
+        self.assertTrue(self.state.exists())
+        self.failures.clear()
+        self.assertEqual(self.change["_change_source_daemon"](False), 0)
+        self.assertFalse(self.intent.exists())
+
+    def test_explicit_remove_cancels_intent_even_on_preflight_conflict(self):
+        self.write_intent("enabled-active")
+        helper = self.public / "auto-cpufreq-remove"
+        helper.write_text("different helper")
+        self.assertNotEqual(self.change["_change_source_daemon"](False), 0)
+        self.assertEqual(self.intent.read_text(), "absent\n")
+        self.assertEqual(helper.read_text(), "different helper")
+        self.assertFalse(self.calls)
+
+    def test_unmanaged_intent_is_not_overwritten(self):
+        self.intent.symlink_to(self.stats)
+        self.assertNotEqual(self.change["_change_source_daemon"](False), 0)
+        self.assertTrue(self.intent.is_symlink())
+        self.assertFalse(self.calls)
+        self.intent.unlink()
+        self.write_intent("invalid")
+        self.assertNotEqual(self.change["_change_source_daemon"](True), 0)
+        self.assertEqual(self.intent.read_text(), "invalid\n")
+        self.assertFalse(self.calls)
+
     def test_lock_conflict_and_stale_generation_never_change_services(self):
         old = self.install_root / "releases/old/venv"
         new = self.install_root / "releases/new/venv"
@@ -219,24 +322,6 @@ class SourceDaemonTests(unittest.TestCase):
         self.change["SOURCE_PACKAGE_FILE"] = new / "core.py"
         self.assertEqual(self.change["_source_daemon_operation"](False), 0)
         change.assert_called_once_with(False)
-
-
-class SourceUpdateTests(unittest.TestCase):
-    def test_failed_fetch_never_stops_daemon(self):
-        with tempfile.TemporaryDirectory() as directory:
-            before_install = Mock(return_value=True)
-            run = Mock(side_effect=lambda command, **kwargs: SimpleNamespace(
-                returncode=int("fetch" in command)))
-            update = core_functions(
-                run=run, GITHUB="https://example.invalid/auto-cpufreq",
-                mkdtemp=tempfile.mkdtemp,
-                rmtree=shutil.rmtree,
-            )["new_update"]
-            self.assertFalse(update(directory, "v3.2.1", before_install))
-            before_install.assert_not_called()
-            self.assertFalse(any("./auto-cpufreq-installer" in args[0]
-                                 for args, _ in run.call_args_list))
-            self.assertEqual(list(Path(directory).iterdir()), [])
 
 
 if __name__ == "__main__":

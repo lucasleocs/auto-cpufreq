@@ -227,14 +227,18 @@ function managed_release_path {
     && { ! path_exists "$release_dir" || secure_directory "$release_dir"; }
 }
 
-function current_release {
+function linked_release {
   local target
-  target="$(readlink "$CURRENT_PATH")" || return 1
+  target="$(readlink "$1")" || return 1
   case "$target" in
     releases/*) target="$INSTALL_ROOT/$target";;
   esac
   managed_release_path "$target" || return 1
   printf '%s\n' "$target"
+}
+
+function current_release {
+  linked_release "$CURRENT_PATH"
 }
 
 function validate_install_layout {
@@ -245,10 +249,13 @@ function validate_install_layout {
       return 1
     fi
   done
-  if path_exists "$CURRENT_PATH" && ! current_release >/dev/null; then
-    echo "Error: $CURRENT_PATH is not a managed release link."
-    return 1
-  fi
+  for path in "$CURRENT_PATH" "$INSTALL_ROOT/previous"; do
+    if path_exists "$path" && ! linked_release "$path" >/dev/null; then
+      echo "Error: $path is not a managed release link."
+      return 1
+    fi
+  done
+  read_daemon_intent >/dev/null || return 1
   for path in "$RELEASES_PATH"/* "$RELEASES_PATH"/.[!.]* "$RELEASES_PATH"/..?*; do
     path_exists "$path" || continue
     if ! managed_release_path "$path"; then
@@ -259,7 +266,9 @@ function validate_install_layout {
   for path in "$INSTALL_ROOT"/* "$INSTALL_ROOT"/.[!.]* "$INSTALL_ROOT"/..?*; do
     path_exists "$path" || continue
     case "$(basename "$path")" in
-      releases|venv|source|current|override.pickle|turbo-override.pickle|.public-file.*|.current.*) ;;
+      releases|venv|source|current|previous|source-update.py|.source-update.py.*|.daemon-intent|override.pickle|turbo-override.pickle|.public-file.*|.current.*|.previous.*) ;;
+      .daemon-intent.*)
+        [ -f "$path" ] && [ ! -L "$path" ] && [ "$(stat -Lc '%u' "$path" 2>/dev/null)" = 0 ] || return 1;;
       .power-state|.power-bluetooth.*|.power-restored.*)
         secure_directory "$path" || return 1;;
       .power-unit.*)
@@ -374,7 +383,8 @@ function validate_integration_files {
     && validate_source_file "$APPLICATIONS_PATH/$AUTO_CPUFREQ_GTK_DESKTOP_FILE" "scripts/$AUTO_CPUFREQ_GTK_DESKTOP_FILE" \
     && validate_source_file "$AUTO_CPUFREQ_FILE-install" scripts/auto-cpufreq-install.sh \
     && validate_source_file "$AUTO_CPUFREQ_FILE-remove" scripts/auto-cpufreq-remove.sh \
-    && validate_source_file "/usr/local/bin/cpufreqctl.auto-cpufreq" scripts/cpufreqctl.sh
+    && validate_source_file "/usr/local/bin/cpufreqctl.auto-cpufreq" scripts/cpufreqctl.sh \
+    && validate_source_file "$INSTALL_ROOT/source-update.py" scripts/auto-cpufreq-source-update.py
 }
 
 function native_installation_absent {
@@ -447,7 +457,7 @@ function source_revision {
   fi
 
   if [ -z "${revision:-}" ] && [ -r "$SOURCE_ROOT/.git_archival.json" ]; then
-    revision="$("$PYTHON_BIN" - "$SOURCE_ROOT/.git_archival.json" <<'PYREVISION'
+    revision="$("$PYTHON_BIN" -I - "$SOURCE_ROOT/.git_archival.json" <<'PYREVISION'
 import json
 import re
 import sys
@@ -473,6 +483,40 @@ PYREVISION
   fi
 }
 
+function source_exact_tag {
+  local version="$1" git_root tag="" candidate head tagged
+  [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 0
+  git_root="$(git -c safe.directory="$SOURCE_ROOT" -C "$SOURCE_ROOT" rev-parse --show-toplevel 2>/dev/null || true)"
+  if [ -n "$git_root" ] && [ "$(readlink -f "$git_root")" = "$SOURCE_ROOT" ]; then
+    head="$(git -c safe.directory="$SOURCE_ROOT" -C "$SOURCE_ROOT" rev-parse --verify 'HEAD^{commit}')" || return 1
+    for candidate in "v$version" "$version"; do
+      tagged="$(git -c safe.directory="$SOURCE_ROOT" -C "$SOURCE_ROOT" rev-parse --verify "refs/tags/$candidate^{commit}" 2>/dev/null || true)"
+      if [ "$tagged" = "$head" ]; then
+        tag="$candidate"
+        break
+      fi
+    done
+  elif [ -r "$SOURCE_ROOT/.git_archival.json" ]; then
+    tag="$("$PYTHON_BIN" -I -c 'import json,sys; print(json.load(open(sys.argv[1])).get("describe", ""))' "$SOURCE_ROOT/.git_archival.json")" || return 1
+  fi
+  if [[ "$tag" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+$ ]] && [ "${tag#v}" = "$version" ]; then
+    printf '%s\n' "$tag"
+  fi
+}
+
+# auto-cpufreq-update-version-v1
+function record_release_version {
+  local release_dir="$1" version="${2%%+*}" tag
+  tag="$(source_exact_tag "$version")" || return 1
+  if [ -n "${AUTO_CPUFREQ_UPDATE_VERSION+x}" ] \
+    && { [ "$version" != "$AUTO_CPUFREQ_UPDATE_VERSION" ] || [ -z "$tag" ]; }; then
+    echo "Error: The candidate is not the requested release $AUTO_CPUFREQ_UPDATE_VERSION."
+    return 1
+  fi
+  printf '%s\n' "$version" > "$release_dir/version" \
+    && printf '%s\n' "$tag" > "$release_dir/release-tag"
+}
+
 function release_is_complete {
   local release_dir="$1"
 
@@ -485,25 +529,29 @@ function release_is_complete {
     && [ -x "$release_dir/venv/bin/auto-cpufreq-gtk" ]
 }
 
-function set_current_release {
-  local release_dir="$1"
+function set_release_link {
+  local release_dir="$1" link="$2"
   local release_name
-  local temporary_current="$INSTALL_ROOT/.current.$$"
+  local temporary_current="$INSTALL_ROOT/.$(basename "$link").$$"
 
   if ! managed_release_path "$release_dir" \
-    || { path_exists "$CURRENT_PATH" && ! current_release >/dev/null; }; then
-    echo "Error: Refusing to replace an unmanaged current installation path."
+    || { path_exists "$link" && ! linked_release "$link" >/dev/null; }; then
+    echo "Error: Refusing to replace an unmanaged release link: $link"
     return 1
   fi
 
   release_name="$(basename "$release_dir")"
   rm -f -- "$temporary_current"
   if ! ln -s "releases/$release_name" "$temporary_current" \
-    || ! mv -Tf "$temporary_current" "$CURRENT_PATH"; then
+    || ! mv -Tf "$temporary_current" "$link"; then
     rm -f -- "$temporary_current"
     echo "Error: Failed to select the source release."
     return 1
   fi
+}
+
+function set_current_release {
+  set_release_link "$1" "$CURRENT_PATH"
 }
 
 function activate_release {
@@ -609,11 +657,12 @@ function restore_public_files {
 }
 
 function discard_public_file_backups {
-  local backup_file
+  local backup_file status=0
 
   for backup_file in "${PUBLIC_FILE_BACKUPS[@]:-}"; do
-    [ -z "$backup_file" ] || rm -f -- "$backup_file"
+    [ -z "$backup_file" ] || rm -f -- "$backup_file" || status=1
   done
+  return "$status"
 }
 
 function verify_command_version {
@@ -739,7 +788,9 @@ function build_release_generation {
     echo "Error: Failed to allocate a source release directory."
     return 1
   }
-  if ! chmod 755 "$release_dir"; then
+  # Record generation ownership before the potentially lengthy venv build,
+  # so a hard interruption leaves a recognizable managed generation.
+  if ! printf '%s\n' "$revision" > "$release_dir/revision" || ! chmod 755 "$release_dir"; then
     discard_release "$release_dir"
     return 1
   fi
@@ -821,8 +872,7 @@ function build_release_generation {
   fi
 
   if ! mkdir -p "$release_dir/share" \
-    || ! cp -r "$SOURCE_ROOT/scripts" "$SOURCE_ROOT/images" "$release_dir/share/" \
-    || ! printf '%s\n' "$revision" > "$release_dir/revision"; then
+    || ! cp -r "$SOURCE_ROOT/scripts" "$SOURCE_ROOT/images" "$release_dir/share/"; then
     echo "Error: Failed to install version-specific source resources."
     discard_release "$release_dir"
     return 1
@@ -848,6 +898,11 @@ function build_release_generation {
     return 1
   fi
 
+  if ! record_release_version "$release_dir" "$installed_version"; then
+    discard_release "$release_dir"
+    return 1
+  fi
+
   # Activation only accepts candidates carrying this marker. It is written
   # after every executable and version-specific resource has been verified.
   if ! touch "$release_dir/.complete"; then
@@ -857,6 +912,88 @@ function build_release_generation {
   fi
 
   PREPARED_RELEASE="$release_dir"
+}
+
+function valid_daemon_state {
+  case "$1" in
+    absent|enabled-active|enabled-inactive|disabled-active|disabled-inactive) return 0;;
+    *) return 1;;
+  esac
+}
+
+function read_daemon_state {
+  local state
+  state="$(bash "$SOURCE_ROOT/scripts/auto-cpufreq-remove.sh" --source "${1:---state}")" || return 1
+  valid_daemon_state "$state" || return 1
+  printf '%s\n' "$state"
+}
+
+# A persisted intent is authoritative even if an interrupted service change
+# left the init manager without a complete enabled/active state to report.
+function daemon_cleanup_state {
+  local status=0
+  if ! path_exists "$INSTALL_ROOT/.daemon-intent"; then
+    read_daemon_state
+    return $?
+  fi
+  bash "$SOURCE_ROOT/scripts/auto-cpufreq-remove.sh" --source --check >&2 || status=$?
+  case "$status" in
+    0) printf 'absent\n';;
+    10) printf 'residue\n';;
+    *) return 1;;
+  esac
+}
+
+function read_daemon_intent {
+  local file="$INSTALL_ROOT/.daemon-intent" state
+  path_exists "$file" || return 0
+  if [ -L "$file" ] || [ ! -f "$file" ] \
+    || [ "$(stat -Lc '%u' "$file")" != 0 ] || [ "$(stat -Lc '%a' "$file")" != 600 ] \
+    || ! state="$(cat -- "$file")" || ! valid_daemon_state "$state" \
+    || ! cmp -s -- "$file" <(printf '%s\n' "$state"); then
+    echo "Error: Unexpected daemon intent file $file. It was not changed." >&2
+    return 1
+  fi
+  printf '%s\n' "$state"
+}
+
+function record_daemon_intent {
+  local state="$1" temporary
+  valid_daemon_state "$state" && read_daemon_intent >/dev/null || return 1
+  temporary="$(mktemp "$INSTALL_ROOT/.daemon-intent.XXXXXXXX")" || return 1
+  if ! printf '%s\n' "$state" > "$temporary" \
+    || ! chmod 600 "$temporary" || ! mv -Tf "$temporary" "$INSTALL_ROOT/.daemon-intent"; then
+    rm -f -- "$temporary"
+    return 1
+  fi
+}
+
+# Stop only verified source units; don't run the old generation's Python or
+# discard user overrides, configuration, or the recorded daemon intent.
+function cleanup_owned_daemon {
+  local state="$1"
+  if [ "$state" != absent ] || path_exists "$AUTO_CPUFREQ_FILE-remove" \
+    || path_exists "$INSTALL_ROOT/.power-state"; then
+    if ! bash "$SOURCE_ROOT/scripts/auto-cpufreq-remove.sh" --source \
+      || ! source_processes_stopped all \
+      || ! bash "$SOURCE_ROOT/scripts/auto-cpufreq-power-state.sh" restore; then
+      return 1
+    fi
+  fi
+  source_processes_stopped all || return 1
+  rm -f -- "$AUTO_CPUFREQ_FILE-install" "$AUTO_CPUFREQ_FILE-remove" /usr/local/bin/cpufreqctl.auto-cpufreq
+}
+
+function deploy_daemon_state {
+  local desired="$1" template_share="$2" change_power="${3:-true}"
+  [ "$desired" != absent ] || return 0
+  "$PREPARED_RELEASE/venv/bin/python" -I -c '
+from auto_cpufreq.core import _change_source_daemon
+import sys
+sys.exit(_change_source_daemon(True, state=sys.argv[1], preserve_runtime=True,
+                              scripts_dir=sys.argv[2], template_share=sys.argv[3],
+                              disable_power=sys.argv[4] == "true"))
+' "$desired" "$PREPARED_RELEASE/share/scripts" "$template_share" "$change_power"
 }
 
 function rollback_installation {
@@ -876,47 +1013,98 @@ function rollback_installation {
     echo "Error: Failed to restore public auto-cpufreq files."
     ok=false
   fi
-  # Keep the candidate resources if rollback left any integration files behind.
-  if $ok; then
-    discard_release "$PREPARED_RELEASE"
-  else
+  # The independent updater has already been published from the candidate.
+  # Retain its templates for ownership checks and retry until a successful install.
+  if ! $ok; then
     echo "Candidate and remaining backups were kept for recovery."
+    return 1
+  fi
+}
+
+function previous_runtime_usable {
+  local venv="$1" share="$2" version
+  secure_directory "$share" && verify_release_runtime "$venv" \
+    && version="$("$venv/bin/python" -I -c 'from importlib.metadata import version; print(version("auto-cpufreq"))')" \
+    && verify_command_version "$venv/bin/auto-cpufreq" "$version"
+}
+
+function recover_previous_installation {
+  local old_release="$1" old_venv="$2" old_share="$3" desired="$4" change_power="$5" state
+  if previous_runtime_usable "$old_venv" "$old_share"; then
+    if rollback_installation "$old_release" \
+      && deploy_daemon_state "$desired" "$old_share" "$change_power" \
+      && state="$(read_daemon_state --health)" && [ "$state" = "$desired" ] \
+      && rm -f -- "$INSTALL_ROOT/.daemon-intent"; then
+      echo "The previous usable release and daemon state were restored."
+      return 0
+    fi
+    echo "Error: Could not fully restore the previous installation. Daemon intent was kept."
+  else
+    # Do not replace a usable new CLI with the same broken venv that led here.
+    echo "The previous Python runtime is unusable. The prepared release and daemon intent were kept for retry."
   fi
   return 1
 }
 
-function tool_install {
-  local active_version
-  local integration_files_published=false
-  local prepared_share_dir
-  local previous_release=""
-  local daemon_status=0 desktop_file=""
-  local -a PUBLIC_FILE_BACKUPS PUBLIC_FILE_MODES PUBLIC_FILE_TARGETS
+# Do not prune old releases used by GUI/CLI sessions, even when the active
+# link has switched. Older launchers can still contain a /current alias.
+function release_in_use {
+  local release_dir="$1" cmdline arg cwd
+  local -a argv
+  for cmdline in /proc/[0-9]*/cmdline; do
+    argv=()
+    { mapfile -d '' -t argv < "$cmdline"; } 2>/dev/null || continue
+    for arg in "${argv[@]}"; do
+      case "$arg" in
+        "$release_dir"/*|"$CURRENT_PATH"/venv/bin/auto-cpufreq-gtk) return 0;;
+      esac
+    done
+    cwd="$(readlink -- "${cmdline%/cmdline}/cwd" 2>/dev/null || true)"
+    case "$cwd" in "$release_dir"|"$release_dir"/*) return 0;; esac
+  done
+  return 1
+}
 
-  PUBLIC_FILE_TARGETS=(
-    "$AUTO_CPUFREQ_FILE"
-    "$IMG_FILE"
-    "$ORG_FILE"
-    "$AUTO_CPUFREQ_GTK_FILE"
-    "$AUTO_CPUFREQ_FILE-install"
-    "/usr/local/bin/cpufreqctl.auto-cpufreq"
-  )
-  echo
-  validate_install_layout && validate_integration_files && native_installation_absent || return 1
-  bash "$SOURCE_ROOT/scripts/auto-cpufreq-remove.sh" --source --check || daemon_status=$?
-  if [ "$daemon_status" != 0 ] && [ "$daemon_status" != 10 ]; then
-    echo "Error: Could not safely verify daemon ownership."
-    return 1
-  fi
-  if [ "$daemon_status" = 10 ] || path_exists "$AUTO_CPUFREQ_FILE-remove" \
-    || path_exists "$INSTALL_ROOT/.power-state"; then
-    echo "Error: A source daemon is still installed or has pending cleanup."
-    echo "Use 'sudo auto-cpufreq --remove' if it works, otherwise 'sudo ./auto-cpufreq-installer --remove', then retry."
-    return 1
-  fi
+function prune_releases {
+  local active="$1" previous="$2" release revision
+  for release in "$RELEASES_PATH"/*; do
+    [ "$release" != "$active" ] && [ "$release" != "$previous" ] || continue
+    managed_release_path "$release" || continue
+    [ -f "$release/revision" ] && [ ! -L "$release/revision" ] \
+      && [ "$(stat -Lc '%u' "$release/revision")" = 0 ] || continue
+    revision="$(cat -- "$release/revision")" || continue
+    [[ "$revision" =~ ^[0-9a-f]{40}$ ]] && [[ "$(basename "$release")" = "${revision:0:12}."* ]] \
+      && cmp -s -- "$release/revision" <(printf '%s\n' "$revision") || continue
+    if release_in_use "$release"; then
+      echo "Keeping release in use: $release"
+      continue
+    fi
+    discard_release "$release" || return 1
+  done
+}
 
-  source_processes_stopped all || return 1
+# Previous interrupted publications may leave private backups or temporary
+# links. Remove only recognized, root-owned artifacts once the replacement
+# is fully verified; retain unfamiliar files for the administrator.
+function cleanup_install_temporaries {
+  local path name status=0
+  for path in "$INSTALL_ROOT"/.public-file.* "$INSTALL_ROOT"/.daemon-intent.* \
+    "$INSTALL_ROOT"/.source-update.py.* "$INSTALL_ROOT"/.current.* "$INSTALL_ROOT"/.previous.*; do
+    path_exists "$path" || continue
+    name="$(basename "$path")"
+    [ "$(stat -c '%u' "$path")" = 0 ] || continue
+    if [[ "$name" =~ ^\.(public-file|daemon-intent|source-update\.py)\.[a-zA-Z0-9_]{8}$ ]] \
+      && [ -f "$path" ] && [ ! -L "$path" ]; then
+      rm -f -- "$path" || status=1
+    elif [[ "$name" =~ ^\.(current|previous)\.[0-9]+$ ]] \
+      && [ -L "$path" ] && linked_release "$path" >/dev/null; then
+      rm -f -- "$path" || status=1
+    fi
+  done
+  return "$status"
+}
 
+function prepare_source_release {
   # Distro-provided Python modules are installed for /usr/bin/python3 (or the
   # selected EL stream), not for an unrelated python3 earlier in root's PATH.
   PYTHON_BIN="/usr/bin/python3"
@@ -1080,6 +1268,33 @@ function tool_install {
   if ! build_release; then
     return 1
   fi
+}
+
+function tool_install {
+  local active_version cli_published=false integration_files_published=false prepared_share_dir
+  local previous_release="" previous_retained="" desktop_file=""
+  local old_venv="$INSTALL_ROOT/venv" old_share="$LEGACY_SHARE_DIR"
+  local observed_state desired_state pending_intent state change_power=true
+  local -a PUBLIC_FILE_BACKUPS PUBLIC_FILE_MODES PUBLIC_FILE_TARGETS
+
+  PUBLIC_FILE_TARGETS=("$AUTO_CPUFREQ_FILE" "$IMG_FILE" "$ORG_FILE" "$AUTO_CPUFREQ_GTK_FILE")
+  echo
+  validate_install_layout && validate_integration_files && native_installation_absent \
+    && source_processes_stopped live || return 1
+  pending_intent="$(read_daemon_intent)" || return 1
+  if ! observed_state="$(daemon_cleanup_state)"; then
+    echo "Error: Could not safely verify daemon ownership or state."
+    return 1
+  fi
+  [ "$observed_state" != absent ] || source_processes_stopped all || return 1
+  if [ -n "${AUTO_CPUFREQ_UPDATE_VERSION+x}" ] \
+    && ! [[ "$AUTO_CPUFREQ_UPDATE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    echo "Error: Invalid requested update version."
+    return 1
+  fi
+
+  # Prepare everything before stopping a potentially working old daemon.
+  prepare_source_release || return 1
   prepared_share_dir="$PREPARED_RELEASE/share"
   if command -v desktop-file-install >/dev/null 2>&1; then
     if ! desktop-file-install --dir="$PREPARED_RELEASE" "$prepared_share_dir/scripts/$AUTO_CPUFREQ_GTK_DESKTOP_FILE"; then
@@ -1090,46 +1305,69 @@ function tool_install {
     desktop_file="$PREPARED_RELEASE/$AUTO_CPUFREQ_GTK_DESKTOP_FILE"
     PUBLIC_FILE_TARGETS+=("$APPLICATIONS_PATH/$AUTO_CPUFREQ_GTK_DESKTOP_FILE")
   fi
-  if [ -L "$CURRENT_PATH" ]; then
-    previous_release="$(current_release)" || {
-      echo "Error: Failed to resolve the active source release."
-      discard_release "$PREPARED_RELEASE"
-      return 1
-    }
+  if path_exists "$CURRENT_PATH"; then
+    previous_release="$(current_release)" || return 1
+    old_venv="$previous_release/venv"
+    old_share="$previous_release/share"
   fi
-  # Keep every public integration file inside the same rollback boundary as
-  # current. A failed candidate must leave the previously installed command,
-  # desktop integration and PolicyKit entry exactly as they were.
-  if ! validate_integration_files || ! snapshot_public_files; then
+  if path_exists "$INSTALL_ROOT/previous"; then
+    previous_retained="$(linked_release "$INSTALL_ROOT/previous")" || return 1
+  fi
+  if ! validate_install_layout || ! validate_integration_files || ! native_installation_absent \
+    || ! source_processes_stopped live || ! observed_state="$(daemon_cleanup_state)" \
+    || { [ "$observed_state" = absent ] && ! source_processes_stopped all; }; then
+    echo "Error: The current source installation or daemon state could not be safely rechecked."
     discard_release "$PREPARED_RELEASE"
     return 1
   fi
+  # Installing dependencies can take some time. Respect a change made through
+  # the init manager during preparation unless resuming a recorded intent.
+  desired_state="${pending_intent:-$observed_state}"
+  if [ "$desired_state" = disabled-inactive ] && ! path_exists "$INSTALL_ROOT/.power-state"; then
+    change_power=false
+  fi
+  if ! snapshot_public_files; then
+    discard_release "$PREPARED_RELEASE"
+    return 1
+  fi
+  # Even an absent daemon is a deliberate state. Record intent before
+  # publication, so an interrupted CLI migration is retryable by the updater.
+  if ! record_daemon_intent "$desired_state"; then
+    discard_public_file_backups
+    discard_release "$PREPARED_RELEASE"
+    echo "Error: Could not record daemon intent; the prior installation is unchanged."
+    return 1
+  fi
+  # The updater remains independent of the installed interpreter and keeps
+  # working through a failed migration (including rollback to a broken venv).
+  if ! publish_file "$prepared_share_dir/scripts/auto-cpufreq-source-update.py" "$INSTALL_ROOT/source-update.py" 644; then
+    echo "Error: Failed to install the independent source updater."
+    discard_public_file_backups
+    # The record describes the prior desired daemon state. Keep the verified
+    # candidate metadata for a previous updater to retry this release.
+    return 1
+  fi
+
+  if ! state="$(daemon_cleanup_state)" || ! cleanup_owned_daemon "$state"; then
+    discard_public_file_backups
+    echo "Error: Could not safely stop and clean up the old daemon. The previous release and intent were kept."
+    return 1
+  fi
+
   if ! publish_file "$prepared_share_dir/scripts/auto-cpufreq-venv-wrapper" "$AUTO_CPUFREQ_FILE" 755; then
-    echo "Error: Failed to install auto-cpufreq command wrapper."
-    rollback_installation "$previous_release"
-    return 1
-  fi
-
-  # current is the single code activation point. The stable wrapper has been
-  # published, but it keeps resolving the previous generation until this
-  # atomic link replacement succeeds.
-  if ! activate_release "$PREPARED_RELEASE"; then
-    rollback_installation "$previous_release"
-    return 1
-  fi
-
-  # Candidate checks do not exercise the stable command users invoke. Verify
-  # that the published wrapper resolves current before announcing success.
-  if ! active_version="$("$PREPARED_RELEASE/venv/bin/python" -I -c \
-    'from importlib.metadata import version; print(version("auto-cpufreq"))')" \
-    || [ -z "$active_version" ] \
+    echo "Error: Failed to install the auto-cpufreq command wrapper."
+  elif ! activate_release "$PREPARED_RELEASE"; then
+    echo "Error: Failed to activate the prepared source release."
+  elif ! active_version="$("$PREPARED_RELEASE/venv/bin/python" -I -c 'from importlib.metadata import version; print(version("auto-cpufreq"))')" \
     || ! verify_command_version "$AUTO_CPUFREQ_FILE" "$active_version"; then
     echo "Error: The installed auto-cpufreq command failed its final version check."
-    rollback_installation "$previous_release"
-    return 1
+  else
+    cli_published=true
   fi
 
-  if ! publish_file "$prepared_share_dir/images/icon.png" "$IMG_FILE" 644; then
+  if ! $cli_published; then
+    :
+  elif ! publish_file "$prepared_share_dir/images/icon.png" "$IMG_FILE" 644; then
     echo "Error: Failed to install auto-cpufreq icon."
   elif ! publish_file "$prepared_share_dir/scripts/$(basename "$ORG_FILE")" "$ORG_FILE" 644; then
     echo "Error: Failed to install auto-cpufreq PolicyKit policy."
@@ -1138,38 +1376,73 @@ function tool_install {
   elif [ -n "$desktop_file" ] \
     && ! publish_file "$desktop_file" "$APPLICATIONS_PATH/$AUTO_CPUFREQ_GTK_DESKTOP_FILE" 644; then
     echo "Error: Failed to install the auto-cpufreq desktop entry."
-  # The daemon is absent. Old --remove implementations left helpers behind;
-  # leaving those in place prevents deploying helpers from the new generation.
-  elif ! rm -f -- "$AUTO_CPUFREQ_FILE-install" /usr/local/bin/cpufreqctl.auto-cpufreq; then
-    echo "Error: Could not clean up obsolete daemon helpers."
   else
     integration_files_published=true
   fi
 
-  if [ "$integration_files_published" != true ]; then
-    rollback_installation "$previous_release"
+  if ! $integration_files_published; then
+    if previous_runtime_usable "$old_venv" "$old_share"; then
+      recover_previous_installation "$previous_release" "$old_venv" "$old_share" "$desired_state" "$change_power"
+    elif $cli_published; then
+      echo "The new CLI works, but public integration is incomplete. Retry installation; the daemon intent was kept."
+    else
+      # An unverified CLI cannot be left selected. The stable updater and
+      # candidate survive; a later installer can retry the migration.
+      rollback_installation "$previous_release"
+    fi
     return 1
+  fi
+
+  if ! deploy_daemon_state "$desired_state" "$prepared_share_dir" "$change_power" \
+    || ! state="$(read_daemon_state --health)" || [ "$state" != "$desired_state" ]; then
+    echo "Error: The new release could not restore the requested daemon state ($desired_state)."
+    if ! state="$(daemon_cleanup_state)" || ! cleanup_owned_daemon "$state"; then
+      echo "Error: Failed to clean up the new daemon. The active release and intent were kept; retry installation."
+    else
+      if ! recover_previous_installation "$previous_release" "$old_venv" "$old_share" "$desired_state" "$change_power"; then
+        echo "Daemon recovery is pending; retry the source installer."
+      fi
+    fi
+    return 1
+  fi
+
+  if [ -n "$previous_release" ] && [ -d "$previous_release" ]; then
+    if ! set_release_link "$previous_release" "$INSTALL_ROOT/previous"; then
+      echo "Error: The new release is active, but the previous release link could not be saved."
+      return 1
+    fi
+    previous_retained="$previous_release"
   fi
 
   if [ -z "$desktop_file" ]; then
     echo "Warning: desktop-file-install is not available; skipping desktop menu integration."
     echo "The GTK interface can still be launched with auto-cpufreq-gtk."
   fi
-  discard_public_file_backups
-  [ -z "$desktop_file" ] || rm -f -- "$desktop_file"
+  if ! discard_public_file_backups || { [ -n "$desktop_file" ] && ! rm -f -- "$desktop_file"; }; then
+    echo "Error: The new release is active, but temporary integration cleanup failed."
+    return 1
+  fi
+  if command -v update-desktop-database >/dev/null 2>&1; then
+    update-desktop-database "$APPLICATIONS_PATH" || echo "Warning: Failed to refresh the desktop application database."
+  fi
 
-  if command -v update-desktop-database > /dev/null 2>&1; then
-    if ! update-desktop-database "$APPLICATIONS_PATH"; then
-      echo "Warning: Failed to refresh the desktop application database."
+  if ! release_in_use "$INSTALL_ROOT/venv"; then
+    if ! rm -rf -- "$INSTALL_ROOT/venv" "$LEGACY_SHARE_DIR"; then
+      echo "Error: The new release is active, but obsolete legacy files could not be removed."
+      return 1
     fi
+  else
+    echo "Keeping legacy resources used by a running auto-cpufreq session."
+  fi
+  if ! prune_releases "$PREPARED_RELEASE" "$previous_retained" || ! cleanup_install_temporaries; then
+    echo "Error: The new release is active, but old release cleanup failed."
+    return 1
+  fi
+  if ! rm -f -- "$INSTALL_ROOT/.daemon-intent"; then
+    echo "Error: The release and daemon are installed, but daemon intent cleanup failed."
+    return 1
   fi
 
-  # The legacy venv/share copies are no longer executable state once current
-  # and every public entry point refer to the complete new generation.
-  if ! rm -rf -- "$INSTALL_ROOT/venv" "$LEGACY_SHARE_DIR"; then
-    echo "Warning: The new release is active, but obsolete source installation files remain."
-  fi
-  
   header "auto-cpufreq tool successfully installed"
   echo "For list of options, run:"
   echo "auto-cpufreq --help"; echo
@@ -1201,8 +1474,14 @@ function tool_remove {
     return 1
   fi
   if [ "$daemon_status" = 10 ] || path_exists "$AUTO_CPUFREQ_FILE-remove" \
-    || path_exists "$INSTALL_ROOT/.power-state"; then
+    || path_exists "$INSTALL_ROOT/.power-state" || path_exists "$INSTALL_ROOT/.daemon-intent"; then
     source_found=true
+    # Explicit removal cancels pending reinstallation even if cleanup fails.
+    if ! mkdir -p -m 755 "$INSTALL_ROOT" || ! secure_directory "$INSTALL_ROOT" \
+      || ! record_daemon_intent absent; then
+      echo "Error: Could not safely cancel pending daemon recovery; no source files were deleted."
+      return 1
+    fi
     daemon_found=true
     if ! bash "$SOURCE_ROOT/scripts/auto-cpufreq-remove.sh" --source \
       || ! source_processes_stopped all \
