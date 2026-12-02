@@ -923,11 +923,26 @@ peripheral = power_supply_name
 
 Normally, `sudo auto-cpufreq --update` is sufficient. If an older source installation fails before its updater can run (for example, with `ModuleNotFoundError`), use the latest official release's source installer to replace it without first uninstalling the old daemon or environment. This is only for installations made with `auto-cpufreq-installer`, not native packages.
 
-Choose the exact tag of the latest stable release containing this installer from [GitHub Releases](https://github.com/AdnanHodzic/auto-cpufreq/releases), then run the following command, replacing `RELEASE_TAG` with that tag:
+Run the following command to automatically download and install the latest stable release. No version number or manual download is needed:
 
 ```bash
-bash -c 'set -e; tag=RELEASE_TAG; dir=$(mktemp -d); trap '\''rm -rf -- "$dir"'\'' EXIT; git -C "$dir" init -q; git -C "$dir" fetch --no-tags --depth=1 https://github.com/AdnanHodzic/auto-cpufreq.git "refs/tags/$tag:refs/tags/$tag"; git -C "$dir" checkout -q --detach "refs/tags/$tag"; sudo bash "$dir/auto-cpufreq-installer" --install'
+bash -c '
+set -e
+python=/usr/bin/python3
+[ -x "$python" ] || python=/usr/bin/python3.9
+tag=$("$python" -I -S -c "import json, urllib.request; print(json.load(urllib.request.urlopen(\"https://api.github.com/repos/AdnanHodzic/auto-cpufreq/releases/latest\", timeout=15))[\"tag_name\"])")
+[[ "$tag" =~ ^v?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || { echo "Invalid release tag." >&2; exit 1; }
+dir=$(mktemp -d)
+trap "rm -rf -- \"\$dir\"" EXIT
+git -C "$dir" init -q
+git -C "$dir" fetch --no-tags --depth=1 https://github.com/AdnanHodzic/auto-cpufreq.git "refs/tags/$tag:refs/tags/$tag"
+git -C "$dir" checkout -q --detach "refs/tags/$tag^{commit}"
+grep -qxF "# auto-cpufreq-update-version-v1" "$dir/auto-cpufreq-installer" || { echo "The latest release does not include recovery support." >&2; exit 1; }
+sudo env AUTO_CPUFREQ_UPDATE_VERSION="${tag#v}" bash "$dir/auto-cpufreq-installer" --install
+'
 ```
+
+Use this procedure only if the old source updater cannot run. It requires the recovery-capable installer to have been published in a stable release; do not use it to downgrade a newer development or prerelease installation.
 
 The installer checks ownership and preserves the existing daemon state where it can be identified. It does not require Python from the broken installation. If it reports a conflict with a custom or native installation, do not delete those files blindly; inspect the reported conflict first.
 
