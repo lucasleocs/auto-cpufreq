@@ -52,7 +52,12 @@ read_unit() {
 disable_unit() {
     local unit="$1" record
     read_unit "$unit" || return 1
-    [ "$load_state" = not-found ] && return 0
+    if [ "$load_state" = not-found ]; then
+        case "$active_state" in
+            inactive|failed) return 0;;
+            *) echo "Error: $unit has no unit file but has not stopped. Inspect it before installing auto-cpufreq." >&2; return 1;;
+        esac
+    fi
 
     # An alias of another service can be handled via its canonical name once.
     if [ "$unit_id" != "$unit" ]; then
