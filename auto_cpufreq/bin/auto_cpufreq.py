@@ -11,6 +11,7 @@ from subprocess import run
 from auto_cpufreq.battery_scripts.battery import *
 from auto_cpufreq.config.config import config as conf, find_config_file
 from auto_cpufreq.core import *
+from auto_cpufreq.core import _source_script
 from auto_cpufreq.globals import GITHUB, IS_INSTALLED_WITH_AUR, IS_INSTALLED_WITH_SNAP
 from auto_cpufreq.modules.platform_profile import platform_profile
 from auto_cpufreq.modules.system_info import (
@@ -235,13 +236,25 @@ def main(monitor, live, daemon, install, update, remove, force, turbo, config, s
                 ans = input("Do you want to update auto-cpufreq to the latest release? [Y/n]: ").strip().lower()
                 if ans in ['', 'y', 'yes']:
                     os.makedirs(custom_dir, exist_ok=True)
-                    daemon_was_installed = os.path.exists("/usr/local/bin/auto-cpufreq-remove")
-                    if daemon_was_installed:
-                        if remove_daemon() != 0:
-                            print("The existing auto-cpufreq daemon could not be removed; update aborted.")
-                            sys.exit(1)
-                        remove_complete_msg()
-                    if not new_update(custom_dir, target_tag):
+                    daemon_was_installed = False
+
+                    def prepare_update():
+                        nonlocal daemon_was_installed
+                        # Download first; a network failure must not stop the daemon.
+                        status = _source_script("auto-cpufreq-remove.sh", "--source", "--check")
+                        if status not in (0, 10):
+                            return False
+                        existing = status == 10 or os.path.lexists("/usr/local/bin/auto-cpufreq-remove") \
+                            or os.path.lexists(SOURCE_INSTALL_ROOT / ".power-state")
+                        if existing:
+                            if remove_daemon() != 0:
+                                print("The existing auto-cpufreq daemon could not be removed; update aborted.")
+                                return False
+                            daemon_was_installed = True
+                            remove_complete_msg()
+                        return True
+
+                    if not new_update(custom_dir, target_tag, prepare_update):
                         if daemon_was_installed:
                             print("Update failed. Reinstalling the daemon from the active source generation.")
                             daemon_restore = run(["/usr/local/bin/auto-cpufreq", "--install"])

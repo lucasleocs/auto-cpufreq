@@ -3,6 +3,8 @@
 # auto-cpufreq - core functionality
 import click, distro, os, platform, psutil, sys
 from importlib.metadata import metadata, PackageNotFoundError
+from fcntl import flock, LOCK_EX, LOCK_NB
+from stat import S_ISDIR, S_ISREG
 from math import isclose
 from pathlib import Path
 from pickle import dump, load
@@ -10,7 +12,7 @@ from re import search
 from requests import get, exceptions
 from shutil import copy, rmtree
 from subprocess import call, DEVNULL, getoutput, run
-from tempfile import mkdtemp
+from tempfile import mkdtemp, mkstemp
 from time import sleep
 from warnings import filterwarnings
 
@@ -33,6 +35,7 @@ else:
 # - replace get system/CPU load from: psutil.getloadavg() | available in 5.6.2)
 
 SOURCE_INSTALL_ROOT = Path("/opt/auto-cpufreq")
+SOURCE_PACKAGE_FILE = Path(__file__).resolve()
 SOURCE_INSTALL_SCRIPTS_DIR = SOURCE_INSTALL_ROOT / "current/share/scripts"
 SCRIPTS_DIR = SOURCE_INSTALL_SCRIPTS_DIR if SOURCE_INSTALL_SCRIPTS_DIR.is_dir() else Path("/usr/local/share/auto-cpufreq/scripts/")
 CPUS = os.cpu_count()
@@ -138,15 +141,16 @@ def parse_version_output(output):
     return None if match is None else ".".join(match.groups())
 
 def is_source_installation():
-    package_file = Path(__file__).resolve()
-    for source_root in (
-        SOURCE_INSTALL_ROOT / "current",
-        SOURCE_INSTALL_ROOT / "venv",
-    ):
-        try: source_root = source_root.resolve(strict=True)
-        except OSError: continue
-        if package_file.is_relative_to(source_root): return True
-    return False
+    package_file = SOURCE_PACKAGE_FILE
+    # Identify even an old generation whose current link changed while this
+    # process was starting; it must never fall through to native deployment.
+    if package_file.is_relative_to(SOURCE_INSTALL_ROOT / "venv"):
+        return True
+    releases = SOURCE_INSTALL_ROOT / "releases"
+    if not package_file.is_relative_to(releases):
+        return False
+    relative = package_file.relative_to(releases).parts
+    return len(relative) > 2 and relative[1] == "venv"
 
 def check_for_update():
     # Return the exact published tag so the artifact installed below cannot
@@ -206,7 +210,7 @@ def check_for_update():
     print("If installed, the auto-cpufreq daemon will be stopped and reinstalled during this update")
     return latest_tag
 
-def _install_update_from_staging(source_dir, target_tag):
+def _install_update_from_staging(source_dir, target_tag, before_install):
     print(f"Cloning release {target_tag} to {source_dir}")
     # A branch and a tag may share the same short name. Fetching the fully
     # qualified tag ref prevents a branch from being installed by mistake.
@@ -231,6 +235,8 @@ def _install_update_from_staging(source_dir, target_tag):
         return False
 
     print(f"Package cloned to directory {source_dir}")
+    if not before_install():
+        return False
     try:
         installer = run([
             "bash", "./auto-cpufreq-installer", "--install",
@@ -243,7 +249,7 @@ def _install_update_from_staging(source_dir, target_tag):
         return False
     return True
 
-def new_update(custom_dir, target_tag):
+def new_update(custom_dir, target_tag, before_install):
     # The parent directory is user-selected, but the checkout itself must be
     # updater-owned. A unique directory avoids deleting unrelated contents and
     # prevents concurrent downloads from sharing a partially populated tree.
@@ -252,7 +258,7 @@ def new_update(custom_dir, target_tag):
         print(f"Failed to prepare auto-cpufreq release {target_tag}: {error}")
         return False
 
-    try: return _install_update_from_staging(source_dir, target_tag)
+    try: return _install_update_from_staging(source_dir, target_tag, before_install)
     finally:
         try: rmtree(source_dir)
         except OSError as error:
@@ -385,7 +391,108 @@ def remove_complete_msg():
     print("auto-cpufreq daemon successfully removed.")
     footer()
 
+def _source_script(name, *args):
+    return call(["bash", str(SCRIPTS_DIR / name), *args])
+
+
+def _source_daemon_operation(install):
+    # Share the source installer's directory lock, including CLI/GUI calls.
+    lock_dir = Path("/run/auto-cpufreq")
+    fd = None
+    try:
+        lock_dir.mkdir(mode=0o755, exist_ok=True)
+        fd = os.open(lock_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        lock_stat = os.fstat(fd)
+        if lock_stat.st_uid != 0 or lock_stat.st_mode & 0o022:
+            raise PermissionError("unsafe source installer lock directory")
+        flock(fd, LOCK_EX | LOCK_NB)
+
+        root_stat = SOURCE_INSTALL_ROOT.lstat()
+        if not S_ISDIR(root_stat.st_mode) or root_stat.st_uid != 0 or root_stat.st_mode & 0o022:
+            raise PermissionError("unsafe source installation directory")
+        active_venv = SOURCE_INSTALL_ROOT / "current/venv"
+        if not active_venv.is_dir():
+            active_venv = SOURCE_INSTALL_ROOT / "venv"
+        if not SOURCE_PACKAGE_FILE.is_relative_to(active_venv.resolve(strict=True)):
+            raise RuntimeError("the source generation changed; retry using auto-cpufreq")
+        return _change_source_daemon(install)
+    except (OSError, RuntimeError) as error:
+        print(f"Error: source daemon operation failed: {error}")
+        return 1
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
+def _change_source_daemon(install):
+    # Validate the daemon scripts before touching power services or runtime files.
+    helpers = {
+        Path("/usr/local/bin/auto-cpufreq-remove"): SCRIPTS_DIR / "auto-cpufreq-remove.sh",
+        Path("/usr/local/bin/auto-cpufreq-install"): SCRIPTS_DIR / "auto-cpufreq-install.sh",
+        Path("/usr/local/bin/cpufreqctl.auto-cpufreq"): SCRIPTS_DIR / "cpufreqctl.sh",
+    }
+    marker = Path("/usr/local/bin/auto-cpufreq-remove")
+    for path, template in helpers.items():
+        if path.is_symlink() or (path.exists() and (
+            not path.is_file() or path.stat().st_uid != 0 or path.read_bytes() != template.read_bytes()
+        )):
+            print(f"Error: refusing to modify an unmanaged helper: {path}")
+            return 1
+
+    status = _source_script("auto-cpufreq-remove.sh", "--source", "--check")
+    if status not in (0, 10):
+        return status
+    power_state = SOURCE_INSTALL_ROOT / ".power-state"
+    pending = marker.exists() or power_state.exists() or power_state.is_symlink() or status == 10
+
+    if install:
+        if pending:
+            print("Error: an existing or unfinished daemon installation was found. Run 'sudo auto-cpufreq --remove' first.")
+            return 1
+        if _source_script("auto-cpufreq-install.sh", "--source", "--check"):
+            return 1
+        for path in (auto_cpufreq_stats_path, governor_override_state, turbo_override_state):
+            if path.is_symlink() or (path.exists() and not S_ISREG(path.stat().st_mode)):
+                print(f"Error: refusing to use an unexpected runtime path: {path}")
+                return 1
+        # Publish the removal marker first so interruption is recoverable.
+        for path, template in helpers.items():
+            fd, temporary = mkstemp(prefix=f".{path.name}.", dir=path.parent)
+            try:
+                with os.fdopen(fd, "wb") as stream:
+                    stream.write(template.read_bytes())
+                    os.fchmod(stream.fileno(), 0o755)
+                os.replace(temporary, path)
+            finally:
+                Path(temporary).unlink(missing_ok=True)
+        tlp_service_detect()
+        if not _source_script("auto-cpufreq-power-state.sh", "disable"):
+            if not _source_script("auto-cpufreq-install.sh", "--source"):
+                return 0
+        print("Error: daemon deployment failed; attempting cleanup.")
+    elif not pending:
+        print("auto-cpufreq daemon is already removed.")
+        return 0
+
+    # Never restore competing daemons unless the owned service was stopped.
+    if _source_script("auto-cpufreq-remove.sh", "--source"):
+        return 1
+    if _source_script("auto-cpufreq-power-state.sh", "restore"):
+        return 1
+
+    for path in (governor_override_state, auto_cpufreq_stats_path):
+        if path.is_symlink() or (path.exists() and not path.is_file()):
+            print(f"Error: refusing to remove an unexpected runtime path: {path}")
+            return 1
+        path.unlink(missing_ok=True)
+    for path in reversed(helpers):
+        path.unlink(missing_ok=True)
+    return 1 if install else 0
+
+
 def deploy_daemon():
+    if is_source_installation():
+        return _source_daemon_operation(install=True)
     print("\n" + "-" * 21 + " Deploying auto-cpufreq as a daemon " + "-" * 22 + "\n")
 
     cpufreqctl() # deploy cpufreqctl script func call
@@ -413,6 +520,8 @@ def deploy_daemon():
     return call("/usr/local/bin/auto-cpufreq-install", shell=True)
 
 def remove_daemon():
+    if is_source_installation():
+        return _source_daemon_operation(install=False)
     # check if auto-cpufreq is installed
     if not os.path.exists("/usr/local/bin/auto-cpufreq-remove"):
         print("\nauto-cpufreq daemon is not installed.\n")
