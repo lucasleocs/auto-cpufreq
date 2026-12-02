@@ -688,6 +688,8 @@ For source installations, the updater checks the [latest published release](http
 
 The installer builds and verifies the new release as a separate generation before selecting it through `/opt/auto-cpufreq/current`. Download, daemon removal, installation, and final command failures stop the updater without reporting success; a candidate that fails before activation does not replace the active generation.
 
+Source updates hold the same operation lock as the installer and daemon management until the update finishes. Close any running `--live` session before installing, removing or updating. Releases that do not support sharing this lock must be installed manually with their source installer.
+
 Update auto-cpufreq by running: `sudo auto-cpufreq --update`. By default, the selected release tag is cloned to a uniquely named staging directory under `/opt/auto-cpufreq/source`; the updater removes that staging directory after the attempt finishes.
 
 Update and create the staging directory under a custom parent by running: `sudo auto-cpufreq --update=/path/to/directory`
@@ -713,6 +715,8 @@ sudo auto-cpufreq --install  # only if you want the daemon
 ```
 
 The source installer preserves your auto-cpufreq configuration and does not uninstall distribution-provided dependencies. For source daemon installations that record previous power-service and Bluetooth settings, removal restores those changes after stopping the daemon. For older installations without a record, inspect the previous power services (for example, `systemctl status tuned.service tuned-ppd.service power-profiles-daemon.service` on systemd) and Bluetooth boot settings; only re-enable services that should be active on your system. Use the appropriate package manager to remove installations made with other installation methods.
+
+The source installer rejects pip configuration that redirects installation outside its virtual environment. Remove the reported destination option from your environment or pip configuration and retry; package index, proxy and certificate settings can remain.
 
 If removal fails, address the reported error and retry the same command. On s6, an unfinished removal must complete before reinstalling the daemon. If the error identifies unrecognized source-install remnants or a preserved s6 removal directory, inspect and preserve any custom files before removing those remnants; they are not treated as successful cleanup.
 

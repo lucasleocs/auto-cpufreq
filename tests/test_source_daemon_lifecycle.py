@@ -15,6 +15,7 @@ CORE = Path(__file__).resolve().parents[1] / "auto_cpufreq/core.py"
 FUNCTIONS = {
     "_change_source_daemon", "_source_daemon_operation",
     "is_source_installation", "_install_update_from_staging", "new_update",
+    "acquire_source_operation_lock", "_source_lock_args",
 }
 
 
@@ -65,6 +66,7 @@ class SourceDaemonTests(unittest.TestCase):
             governor_override_state=self.override,
             turbo_override_state=self.turbo_override,
             tlp_service_detect=lambda: None,
+            source_live_is_running=lambda: False,
             _source_script=self.source_script,
         )
         real_stat = Path.stat
@@ -141,6 +143,44 @@ class SourceDaemonTests(unittest.TestCase):
                     ("auto-cpufreq-power-state.sh", "restore") in self.calls,
                     not stop_fails,
                 )
+
+    def test_failed_deploy_preserves_previous_runtime_files(self):
+        self.override.write_text("previous override")
+        self.stats.write_text("previous stats")
+        existing_helper = self.public / "cpufreqctl.auto-cpufreq"
+        existing_helper.write_text(existing_helper.name)
+        existing_helper.chmod(0o640)
+        source_script = self.source_script
+
+        def fail_after_start(name, *args):
+            if (name, *args) == ("auto-cpufreq-install.sh", "--source"):
+                self.stats.write_text("failed daemon output")
+                return 1
+            return source_script(name, *args)
+
+        self.change["_source_script"] = fail_after_start
+        self.assertEqual(self.change["_change_source_daemon"](True), 1)
+        self.assertEqual(self.override.read_text(), "previous override")
+        self.assertEqual(self.stats.read_text(), "previous stats")
+        self.assertEqual(existing_helper.read_text(), existing_helper.name)
+        self.assertEqual(stat.S_IMODE(existing_helper.stat().st_mode), 0o640)
+        self.assertFalse((self.public / "auto-cpufreq-install").exists())
+        self.assertFalse((self.public / "auto-cpufreq-remove").exists())
+        self.assertFalse(self.state.exists())
+
+    def test_failed_deploy_does_not_leave_new_stats(self):
+        source_script = self.source_script
+
+        def fail_after_start(name, *args):
+            if (name, *args) == ("auto-cpufreq-install.sh", "--source"):
+                self.stats.write_text("failed daemon output")
+                return 1
+            return source_script(name, *args)
+
+        self.change["_source_script"] = fail_after_start
+        self.assertEqual(self.change["_change_source_daemon"](True), 1)
+        self.assert_helpers(False)
+        self.assertFalse(self.stats.exists())
 
     def test_runtime_path_conflict_leaves_helpers_and_services_untouched(self):
         self.stats.symlink_to(self.install_root / "not-managed")

@@ -210,7 +210,7 @@ def check_for_update():
     print("If installed, the auto-cpufreq daemon will be stopped and reinstalled during this update")
     return latest_tag
 
-def _install_update_from_staging(source_dir, target_tag, before_install):
+def _install_update_from_staging(source_dir, target_tag, before_install, lock_fd=None):
     print(f"Cloning release {target_tag} to {source_dir}")
     # A branch and a tag may share the same short name. Fetching the fully
     # qualified tag ref prevents a branch from being installed by mistake.
@@ -235,12 +235,21 @@ def _install_update_from_staging(source_dir, target_tag, before_install):
         return False
 
     print(f"Package cloned to directory {source_dir}")
+    if lock_fd is not None:
+        try:
+            installer_text = (Path(source_dir) / "auto-cpufreq-installer").read_text()
+        except OSError as error:
+            print(f"Failed to inspect the downloaded installer: {error}")
+            return False
+        if "# auto-cpufreq-update-lock-v1" not in installer_text.splitlines():
+            print("The downloaded release does not support locked updates. Update manually using its source installer.")
+            return False
     if not before_install():
         return False
     try:
         installer = run([
             "bash", "./auto-cpufreq-installer", "--install",
-        ], cwd=source_dir)
+        ], cwd=source_dir, **_source_lock_args(lock_fd))
     except OSError as error:
         print(f"Failed to prepare auto-cpufreq release {target_tag}: {error}")
         return False
@@ -249,7 +258,7 @@ def _install_update_from_staging(source_dir, target_tag, before_install):
         return False
     return True
 
-def new_update(custom_dir, target_tag, before_install):
+def new_update(custom_dir, target_tag, before_install, lock_fd=None):
     # The parent directory is user-selected, but the checkout itself must be
     # updater-owned. A unique directory avoids deleting unrelated contents and
     # prevents concurrent downloads from sharing a partially populated tree.
@@ -258,7 +267,7 @@ def new_update(custom_dir, target_tag, before_install):
         print(f"Failed to prepare auto-cpufreq release {target_tag}: {error}")
         return False
 
-    try: return _install_update_from_staging(source_dir, target_tag, before_install)
+    try: return _install_update_from_staging(source_dir, target_tag, before_install, lock_fd)
     finally:
         try: rmtree(source_dir)
         except OSError as error:
@@ -395,16 +404,59 @@ def _source_script(name, *args):
     return call(["bash", str(SCRIPTS_DIR / name), *args])
 
 
-def _source_daemon_operation(install):
-    # Share the source installer's directory lock, including CLI/GUI calls.
+def _source_lock_args(fd):
+    if fd is None:
+        return {}
+    # Pass the locked open description, not a request to skip the lock.
+    return {"pass_fds": (fd,), "env": {**os.environ, "AUTO_CPUFREQ_LOCK_FD": str(fd)}}
+
+
+def source_live_is_running():
+    # Legacy versions do not take the lock. Recognize their source entry point,
+    # not arbitrary command lines containing auto-cpufreq or --live.
+    for process in psutil.process_iter():
+        if process.pid == os.getpid():
+            continue
+        try:
+            args = process.cmdline()
+        except (psutil.AccessDenied, psutil.NoSuchProcess, psutil.ZombieProcess, OSError):
+            continue
+        if "--live" not in args:
+            continue
+        command = Path(args[0])
+        if command.name != "auto-cpufreq" and not command.name.startswith("python"):
+            continue
+        for directory in ("venv/bin", "current/venv/bin", "releases/*/venv/bin"):
+            if command.parent.match(str(SOURCE_INSTALL_ROOT / directory)) \
+                and str(command.parent / "auto-cpufreq") in args:
+                return True
+    return False
+
+
+def acquire_source_operation_lock():
+    # Bash and Python must lock the same directory inode.
     lock_dir = Path("/run/auto-cpufreq")
     fd = None
     try:
         lock_dir.mkdir(mode=0o755, exist_ok=True)
-        fd = os.open(lock_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-        lock_stat = os.fstat(fd)
-        if lock_stat.st_uid != 0 or lock_stat.st_mode & 0o022:
+        lock_stat = lock_dir.lstat()
+        if not S_ISDIR(lock_stat.st_mode) or lock_stat.st_uid != 0 or lock_stat.st_mode & 0o022:
             raise PermissionError("unsafe source installer lock directory")
+
+        inherited = os.environ.pop("AUTO_CPUFREQ_LOCK_FD", None)
+        if inherited is None:
+            fd = os.open(lock_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        else:
+            if (not inherited.isascii() or not inherited.isdecimal()
+                or len(inherited) > 10 or not 3 <= int(inherited) < 2**31):
+                raise PermissionError("invalid inherited source installer lock descriptor")
+            candidate = int(inherited)
+            if not os.path.samestat(os.fstat(candidate), lock_stat):
+                raise PermissionError("inherited descriptor is not the source installer lock")
+            fd = candidate
+            os.set_inheritable(fd, False)
+        if not os.path.samestat(os.fstat(fd), lock_stat):
+            raise PermissionError("source installer lock directory changed")
         flock(fd, LOCK_EX | LOCK_NB)
 
         root_stat = SOURCE_INSTALL_ROOT.lstat()
@@ -415,6 +467,20 @@ def _source_daemon_operation(install):
             active_venv = SOURCE_INSTALL_ROOT / "venv"
         if not SOURCE_PACKAGE_FILE.is_relative_to(active_venv.resolve(strict=True)):
             raise RuntimeError("the source generation changed; retry using auto-cpufreq")
+        if source_live_is_running():
+            raise RuntimeError("source auto-cpufreq --live is running; stop it and retry")
+        return fd
+    except BaseException:
+        if fd is not None:
+            os.close(fd)
+        raise
+
+
+def _source_daemon_operation(install, lock_fd=None):
+    fd = None
+    try:
+        if lock_fd is None:
+            fd = acquire_source_operation_lock()
         return _change_source_daemon(install)
     except (OSError, RuntimeError) as error:
         print(f"Error: source daemon operation failed: {error}")
@@ -444,6 +510,10 @@ def _change_source_daemon(install):
         return status
     power_state = SOURCE_INSTALL_ROOT / ".power-state"
     pending = marker.exists() or power_state.exists() or power_state.is_symlink() or status == 10
+    runtime_paths = (governor_override_state, auto_cpufreq_stats_path)
+    previous_helpers = {}
+    previous_runtime = set()
+    previous_stats = None
 
     if install:
         if pending:
@@ -455,8 +525,17 @@ def _change_source_daemon(install):
             if path.is_symlink() or (path.exists() and not S_ISREG(path.stat().st_mode)):
                 print(f"Error: refusing to use an unexpected runtime path: {path}")
                 return 1
+        previous_helpers = {path: path.stat().st_mode & 0o7777 for path in helpers if path.exists()}
+        previous_runtime = {path for path in runtime_paths if path.exists()}
+        if auto_cpufreq_stats_path in previous_runtime:
+            # A daemon that fails during startup may already have truncated the old log.
+            previous_stats = auto_cpufreq_stats_path.read_bytes()
         # Publish the removal marker first so interruption is recoverable.
         for path, template in helpers.items():
+            if path in previous_helpers:
+                if previous_helpers[path] != 0o755:
+                    path.chmod(0o755)
+                continue
             fd, temporary = mkstemp(prefix=f".{path.name}.", dir=path.parent)
             try:
                 with os.fdopen(fd, "wb") as stream:
@@ -480,12 +559,22 @@ def _change_source_daemon(install):
     if _source_script("auto-cpufreq-power-state.sh", "restore"):
         return 1
 
-    for path in (governor_override_state, auto_cpufreq_stats_path):
+    for path in runtime_paths:
         if path.is_symlink() or (path.exists() and not path.is_file()):
             print(f"Error: refusing to remove an unexpected runtime path: {path}")
             return 1
+        if install and path in previous_runtime:
+            if path == auto_cpufreq_stats_path and (
+                not path.exists() or path.read_bytes() != previous_stats
+            ):
+                path.write_bytes(previous_stats)
+            continue
         path.unlink(missing_ok=True)
     for path in reversed(helpers):
+        if install and path in previous_helpers:
+            if previous_helpers[path] != 0o755:
+                path.chmod(previous_helpers[path])
+            continue
         path.unlink(missing_ok=True)
     return 1 if install else 0
 

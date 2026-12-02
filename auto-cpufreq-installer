@@ -168,7 +168,9 @@ function install_el_pygobject {
   fi
 }
 
+# auto-cpufreq-update-lock-v1
 function acquire_operation_lock {
+  local fd=9
   if ! command -v flock > /dev/null 2>&1; then
     echo "Error: flock is required to prevent concurrent source installer operations."
     return 1
@@ -177,20 +179,30 @@ function acquire_operation_lock {
   # /run is root-controlled, so validating a private child directory before
   # opening it for locking avoids following a path planted by another user.
   if [ -L "$OPERATION_LOCK_DIR" ] \
-    || ! mkdir -p "$OPERATION_LOCK_DIR" \
-    || [ ! -d "$OPERATION_LOCK_DIR" ] \
-    || [ "$(stat -Lc '%u' "$OPERATION_LOCK_DIR" 2>/dev/null)" != "0" ] \
-    || ! chmod 755 "$OPERATION_LOCK_DIR"; then
+    || ! mkdir -p -m 755 "$OPERATION_LOCK_DIR" \
+    || ! secure_directory "$OPERATION_LOCK_DIR"; then
     echo "Error: Unable to create a secure source installer lock directory."
     return 1
   fi
   # Lock the directory inode itself. This avoids a separately named lock file
   # that could be replaced between validation and opening.
-  exec 9<"$OPERATION_LOCK_DIR" || {
-    echo "Error: Unable to open the source installer lock."
-    return 1
-  }
-  if ! flock -n 9; then
+  if [ "${AUTO_CPUFREQ_LOCK_FD+x}" ]; then
+    fd="$AUTO_CPUFREQ_LOCK_FD"
+    unset AUTO_CPUFREQ_LOCK_FD
+    # The inherited descriptor must refer to this directory, and acquiring
+    # its flock must succeed; an environment variable alone cannot bypass it.
+    if ! [[ "$fd" =~ ^([3-9]|[1-9][0-9]{1,9})$ ]] \
+      || ! [[ "$OPERATION_LOCK_DIR" -ef "/proc/$$/fd/$fd" ]]; then
+      echo "Error: Invalid inherited source installer lock descriptor."
+      return 1
+    fi
+  else
+    exec 9<"$OPERATION_LOCK_DIR" || {
+      echo "Error: Unable to open the source installer lock."
+      return 1
+    }
+  fi
+  if ! flock -n "$fd"; then
     echo "Error: Another auto-cpufreq source installer operation is in progress."
     return 1
   fi
@@ -665,7 +677,53 @@ function has_new_dependency_issues {
   return 1
 }
 
+function verify_pip_destination {
+  # Read pip's configuration without dispatching its CLI: --python can
+  # redirect even "pip config list" to another interpreter.
+  "$1" -I - <<'PIPCONFIG'
+try:
+    from pip._internal.configuration import Configuration
+
+    config = Configuration(isolated=False)
+    config.load()
+    values = {}
+    for key, value in config.items():
+        # Older pip versions return flat entries; newer ones group by file.
+        if isinstance(value, dict):
+            values.update(value)
+        else:
+            values[key] = value
+    if any(not isinstance(key, str) or "." not in key or
+           not isinstance(value, str) for key, value in values.items()):
+        raise ValueError("Unexpected pip configuration format")
+except Exception:
+    raise SystemExit("Error: Could not safely read pip installation configuration.")
+
+for option in ("target", "prefix", "root", "user", "python", "install-option"):
+    keys = [f"{section}.{option}" for section in (":env:", "install", "global")]
+    active = [key for key in keys if values.get(key)]
+    if not active:
+        continue
+    # A false user-install setting is safe, including an environment override.
+    if option == "user" and values[active[0]].lower() in ("0", "false", "no", "off", "n", "f"):
+        continue
+    raise SystemExit(f"Error: pip configuration {active[0]} can install outside the virtual environment. "
+                     "Remove this setting before retrying.")
+PIPCONFIG
+}
+
 function build_release {
+  # The managed release is intended for unprivileged CLI and GTK users.
+  # Keep the administrator's original umask for the rest of the installer.
+  local saved_umask status=0
+  saved_umask="$(umask)"
+  umask 022
+  build_release_generation || status=$?
+  umask "$saved_umask"
+  return "$status"
+}
+
+function build_release_generation {
   local existing_dependency_issues
   local candidate_dependency_issues
   local release_dir
@@ -702,14 +760,18 @@ function build_release {
     discard_release "$release_dir"
     return 1
   fi
-  if ! "$venv_python" -I -m pip --version > /dev/null; then
-    echo "Error: pip is unavailable inside the Python virtual environment."
+  if ! verify_pip_destination "$venv_python"; then
     discard_release "$release_dir"
     return 1
   fi
 
   if ! "$venv_python" -I -m pip install --upgrade pip wheel; then
     echo "Error: Failed to install Python build dependencies."
+    discard_release "$release_dir"
+    return 1
+  fi
+  # Recheck with the upgraded pip's configuration parser.
+  if ! verify_pip_destination "$venv_python"; then
     discard_release "$release_dir"
     return 1
   fi
