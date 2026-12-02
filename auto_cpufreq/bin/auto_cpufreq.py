@@ -11,7 +11,7 @@ from subprocess import run
 from auto_cpufreq.battery_scripts.battery import *
 from auto_cpufreq.config.config import config as conf, find_config_file
 from auto_cpufreq.core import *
-from auto_cpufreq.core import _source_script
+from auto_cpufreq.core import _source_daemon_operation, _source_lock_args, _source_script
 from auto_cpufreq.globals import GITHUB, IS_INSTALLED_WITH_AUR, IS_INSTALLED_WITH_SNAP
 from auto_cpufreq.modules.platform_profile import platform_profile
 from auto_cpufreq.modules.system_info import (
@@ -21,7 +21,30 @@ from auto_cpufreq.modules.system_info import (
 from auto_cpufreq.modules.system_monitor import ViewType, SystemMonitor
 # import everything from power_helper, including bluetooth_disable and bluetooth_enable
 from auto_cpufreq.power_helper import *
-from threading import Thread
+from threading import Event, Thread
+
+
+def _lock_source_command():
+    if not is_source_installation():
+        return None
+    try:
+        fd = acquire_source_operation_lock()
+    except (OSError, RuntimeError) as error:
+        raise click.ClickException(f"source operation failed: {error}")
+    # Keep the lock through UI shutdown or the entire update, including
+    # exceptions and sys.exit() in the command body.
+    click.get_current_context().call_on_close(lambda: os.close(fd))
+    return fd
+
+
+def _check_source_live_daemon():
+    # Even a stopped or partially removed service still owns the helpers.
+    status = _source_script("auto-cpufreq-remove.sh", "--source", "--check")
+    if status not in (0, 10):
+        raise click.ClickException("could not verify source daemon ownership")
+    if status == 10 or os.path.lexists("/usr/local/bin/auto-cpufreq-remove") \
+        or os.path.lexists(SOURCE_INSTALL_ROOT / ".power-state"):
+        raise click.ClickException("remove the installed or unfinished daemon with 'sudo auto-cpufreq --remove' before using --live")
 
 @click.command()
 @click.option("--monitor", is_flag=True, help="Monitor and see suggestions for CPU optimizations")
@@ -126,8 +149,11 @@ def main(monitor, live, daemon, install, update, remove, force, turbo, config, s
             if IS_INSTALLED_WITH_SNAP:
                 daemon_running_msg()
                 sys.exit(0)
-            running_daemon_check()
             root_check()
+            lock_fd = _lock_source_command()
+            running_daemon_check()
+            if lock_fd is not None:
+                _check_source_live_daemon()
             start_battery_daemon()
             conf.notifier.start()
             if IS_INSTALLED_WITH_SNAP:
@@ -135,7 +161,6 @@ def main(monitor, live, daemon, install, update, remove, force, turbo, config, s
                 tlp_service_detect_snap()
             else:
                 gnome_power_detect_live()
-                tuned_stop_live()
                 tlp_service_detect()
             
             if IS_INSTALLED_WITH_SNAP or tlp_stat_exists or (systemctl_exists and not bool(gnome_power_status)):
@@ -145,36 +170,46 @@ def main(monitor, live, daemon, install, update, remove, force, turbo, config, s
                     conf.stop_watching()
                     sys.exit(0)
 
-            gnome_power_stop_live()
-            cpufreqctl()
+            live_stop = Event()
             def live_daemon():
                 # Redirect stdout to suppress prints
                 class NullWriter:
                     def write(self, _): pass
                     def flush(self): pass
+                previous_stdout = sys.stdout
                 try:
                     sys.stdout = NullWriter()
-                    
-                    while True:
-                        time.sleep(1)
+                    while not live_stop.wait(1):
                         set_autofreq()
                 except KeyboardInterrupt:
                     raise
                 except Exception:
                     pass
+                finally:
+                    sys.stdout = previous_stdout
             
             def live_daemon_off():
+                # A source installer must not race the worker's final CPU
+                # changes or the restoration of the helper and power services.
+                live_stop.set()
+                if thread.ident is not None:
+                    thread.join()
                 gnome_power_start_live()
                 tuned_start_live()
                 cpufreqctl_restore()
                 conf.stop_watching()
             
             thread = Thread(target=live_daemon, daemon=True)
-            thread.start()
-            
-            monitor = SystemMonitor(type=ViewType.LIVE,
-                                    diagnostic_log=diagnostic_log)
-            monitor.run(on_quit=live_daemon_off)
+            try:
+                tuned_stop_live()
+                gnome_power_stop_live()
+                cpufreqctl()
+                thread.start()
+                monitor = SystemMonitor(type=ViewType.LIVE,
+                                        diagnostic_log=diagnostic_log)
+                monitor.run()
+            finally:
+                live_daemon_off()
         elif daemon:
             config_info_dialog()
             root_check()
@@ -235,6 +270,7 @@ def main(monitor, live, daemon, install, update, remove, force, turbo, config, s
                 if target_tag is False: return
                 ans = input("Do you want to update auto-cpufreq to the latest release? [Y/n]: ").strip().lower()
                 if ans in ['', 'y', 'yes']:
+                    lock_fd = _lock_source_command()
                     os.makedirs(custom_dir, exist_ok=True)
                     daemon_was_installed = False
 
@@ -247,23 +283,26 @@ def main(monitor, live, daemon, install, update, remove, force, turbo, config, s
                         existing = status == 10 or os.path.lexists("/usr/local/bin/auto-cpufreq-remove") \
                             or os.path.lexists(SOURCE_INSTALL_ROOT / ".power-state")
                         if existing:
-                            if remove_daemon() != 0:
+                            result = _source_daemon_operation(False, lock_fd) if lock_fd is not None else remove_daemon()
+                            if result != 0:
                                 print("The existing auto-cpufreq daemon could not be removed; update aborted.")
                                 return False
                             daemon_was_installed = True
                             remove_complete_msg()
                         return True
 
-                    if not new_update(custom_dir, target_tag, prepare_update):
+                    if not new_update(custom_dir, target_tag, prepare_update, lock_fd):
                         if daemon_was_installed:
                             print("Update failed. Reinstalling the daemon from the active source generation.")
-                            daemon_restore = run(["/usr/local/bin/auto-cpufreq", "--install"])
+                            daemon_restore = run(["/usr/local/bin/auto-cpufreq", "--install"],
+                                                 **_source_lock_args(lock_fd))
                             if daemon_restore.returncode != 0:
                                 print("The daemon could not be restored automatically; run `sudo auto-cpufreq --install` after resolving the reported error.")
                         sys.exit(1)
                     if daemon_was_installed:
                         print("enabling daemon")
-                        daemon_install = run(["/usr/local/bin/auto-cpufreq", "--install"])
+                        daemon_install = run(["/usr/local/bin/auto-cpufreq", "--install"],
+                                             **_source_lock_args(lock_fd))
                         if daemon_install.returncode != 0:
                             print("The source release was updated, but the daemon could not be installed.")
                             sys.exit(1)
