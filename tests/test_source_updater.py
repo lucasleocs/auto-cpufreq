@@ -28,6 +28,8 @@ class UpdaterTests(unittest.TestCase):
         self.install = self.root / "opt"
         self.bin = self.root / "bin"
         self.command = self.bin / "auto-cpufreq"
+        self.icon = self.root / "auto-cpufreq.png"
+        self.policy = self.root / "org.auto-cpufreq.pkexec.policy"
         self.lock = self.root / "lock"
         self.release = self.install / "releases/123456789abc.abcdefgh"
         self.scripts = self.release / "share/scripts"
@@ -35,12 +37,26 @@ class UpdaterTests(unittest.TestCase):
         self.bin.mkdir()
         self.command.write_text("#!/bin/sh\necho 'auto-cpufreq version: 3.2.0 (git: 1234567)'\n")
         self.command.chmod(0o755)
+        (self.scripts / "auto-cpufreq-venv-wrapper").write_bytes(self.command.read_bytes())
+        (self.release / "share/images").mkdir()
+        self.public_files = {
+            self.bin / "auto-cpufreq-gtk": (self.scripts / "start_app", b"#!/bin/sh\nexit 0\n", 0o755),
+            self.icon: (self.release / "share/images/icon.png", b"icon", 0o644),
+            self.policy: (self.scripts / self.policy.name, b"policy", 0o644),
+        }
+        for path, (template, content, mode) in self.public_files.items():
+            template.write_bytes(content)
+            path.write_bytes(content)
+            path.chmod(mode)
+        (self.scripts / "style.css").write_text("/* test stylesheet */\n")
+        (self.scripts / "style.css").chmod(0o644)
         (self.release / "version").write_text("3.2.0\n")
         (self.release / "release-tag").write_text("v3.2.0\n")
         (self.release / ".complete").touch()
         (self.install / "current").symlink_to(self.release)
         (self.scripts / "auto-cpufreq-remove.sh").write_text("echo absent\n")
-        self.patch(UPDATER, ROOT=self.install, COMMAND=self.command, LOCK_DIR=self.lock, gtk_runtime_healthy=lambda _: True)
+        self.patch(UPDATER, ROOT=self.install, COMMAND=self.command, ICON=self.icon, POLICY=self.policy,
+                   LOCK_DIR=self.lock, gtk_runtime_healthy=lambda _: True)
         self.patch(os, geteuid=lambda: 0)
         original_lstat = Path.lstat
         def lstat(path, *args, **kwargs):
@@ -59,6 +75,22 @@ class UpdaterTests(unittest.TestCase):
             mock = patch.object(obj, name, value)
             mock.start()
             self.addCleanup(mock.stop)
+
+    def deploy_daemon(self, state, *, power=True):
+        (self.scripts / "auto-cpufreq-remove.sh").write_text(f"echo {state}\n")
+        (self.scripts / "auto-cpufreq-install.sh").write_text("#!/bin/sh\nexit 0\n")
+        (self.scripts / "cpufreqctl.sh").write_text("#!/bin/sh\nexit 0\n")
+        helpers = {
+            self.bin / "auto-cpufreq-remove": self.scripts / "auto-cpufreq-remove.sh",
+            self.bin / "auto-cpufreq-install": self.scripts / "auto-cpufreq-install.sh",
+            self.bin / "cpufreqctl.auto-cpufreq": self.scripts / "cpufreqctl.sh",
+        }
+        for path, template in helpers.items():
+            path.write_bytes(template.read_bytes())
+            path.chmod(0o755)
+        if power:
+            (self.install / ".power-state").mkdir(mode=0o700)
+        return helpers
 
     def test_current_healthy_release_does_not_prompt(self):
         self.patch(UPDATER, latest_release=lambda: "v3.2.0")
@@ -86,15 +118,122 @@ class UpdaterTests(unittest.TestCase):
             self.assertEqual(out.getvalue(), "v3.2.0\n")
 
     def test_failed_daemon_forces_same_version_repair(self):
-        (self.bin / "auto-cpufreq-remove").touch()
+        self.deploy_daemon("enabled-active")
         (self.scripts / "auto-cpufreq-remove.sh").write_text("exit 1\n")
+        (self.bin / "auto-cpufreq-remove").write_text("exit 1\n")
         self.patch(UPDATER, latest_release=lambda: "v3.2.0")
         self.assertEqual(UPDATER.select_release(), ("v3.2.0", (3, 2, 0)))
 
     def test_disabled_inactive_legacy_daemon_without_journal_is_healthy(self):
-        (self.bin / "auto-cpufreq-remove").touch()
-        (self.scripts / "auto-cpufreq-remove.sh").write_text("echo disabled-inactive\n")
+        self.deploy_daemon("disabled-inactive", power=False)
         self.assertTrue(UPDATER.healthy(self.release, (3, 2, 0)))
+
+    def test_missing_metadata_repairs_without_downgrade(self):
+        for name, value in (("version", "3.2.0\n"), (".complete", "")):
+            with self.subTest(name=name):
+                path = self.release / name
+                path.unlink()
+                with patch.object(UPDATER, "latest_release", return_value="v3.2.0"):
+                    self.assertEqual(UPDATER.select_release(), ("v3.2.0", (3, 2, 0)))
+                with patch.object(UPDATER, "latest_release", return_value="v3.1.0"):
+                    with self.assertRaisesRegex(ValueError, "downgrade"):
+                        UPDATER.select_release()
+                path.write_text(value)
+
+    def test_conflicting_or_unsafe_metadata_is_not_used_to_repair(self):
+        version = self.release / "version"
+        tag = self.release / "release-tag"
+        version.write_text("3.3.0\n")
+        with self.assertRaisesRegex(ValueError, "does not match"):
+            UPDATER.installed_version(self.release)
+        version.write_text("3.2.0\n")
+        tag.unlink()
+        (self.install / ".daemon-intent").write_text("enabled-active\n")
+        with self.assertRaisesRegex(ValueError, "tag is missing"):
+            UPDATER.installed_version(self.release)
+        tag.symlink_to(version)
+        with self.assertRaises(PermissionError):
+            UPDATER.installed_version(self.release)
+
+    def test_interrupted_legacy_migration_uses_verified_candidate(self):
+        legacy = self.install / "releases/abcdef012345.abcdefgh"
+        legacy.mkdir()
+        (legacy / ".complete").touch()
+        (self.install / "current").unlink()
+        (self.install / "current").symlink_to(legacy)
+        (self.install / ".daemon-intent").write_text("enabled-active\n")
+        self.patch(UPDATER, latest_release=lambda: "v3.2.0")
+        self.assertEqual(UPDATER.select_release(), ("v3.2.0", (3, 2, 0)))
+
+    def test_missing_current_does_not_ignore_development_or_newer_metadata(self):
+        (self.install / "current").unlink()
+        other = self.install / "releases/abcdef012345.abcdefgh"
+        other.mkdir()
+        (other / "version").write_text("3.3.0\n")
+        (other / "release-tag").write_text("v3.3.0\n")
+        self.patch(UPDATER, latest_release=lambda: "v3.2.0")
+        with self.assertRaisesRegex(ValueError, "downgrade"):
+            UPDATER.select_release()
+        (other / "release-tag").unlink()
+        with self.assertRaisesRegex(ValueError, "downgrade"):
+            UPDATER.select_release()
+        (other / "release-tag").write_text("")
+        with self.assertRaisesRegex(ValueError, "Development checkouts"):
+            UPDATER.select_release()
+
+    def test_public_files_and_daemon_helpers_must_match(self):
+        helpers = self.deploy_daemon("enabled-active")
+        files = [*self.public_files, *helpers, self.command]
+        self.assertTrue(UPDATER.healthy(self.release, (3, 2, 0)))
+        for path in files:
+            content = path.read_bytes()
+            mode = path.stat().st_mode & 0o777
+            with self.subTest(path=path.name):
+                path.unlink()
+                self.assertFalse(UPDATER.healthy(self.release, (3, 2, 0)))
+                path.write_bytes(b"unexpected file")
+                path.chmod(mode)
+                self.assertFalse(UPDATER.healthy(self.release, (3, 2, 0)))
+                path.write_bytes(content)
+                path.chmod(0o600)
+                self.assertFalse(UPDATER.healthy(self.release, (3, 2, 0)))
+                path.chmod(mode)
+        self.assertTrue(UPDATER.healthy(self.release, (3, 2, 0)))
+
+    def test_unrecognized_wrapper_is_not_executed(self):
+        self.command.write_text("unexpected wrapper\n")
+        with patch.object(UPDATER, "command_version", side_effect=AssertionError("unsafe wrapper executed")):
+            self.assertFalse(UPDATER.healthy(self.release, (3, 2, 0)))
+
+    def test_absent_daemon_allows_debug_helper_but_not_orphan_install_marker(self):
+        (self.scripts / "cpufreqctl.sh").write_text("#!/bin/sh\nexit 0\n")
+        helper = self.bin / "cpufreqctl.auto-cpufreq"
+        helper.write_bytes((self.scripts / "cpufreqctl.sh").read_bytes())
+        helper.chmod(0o755)
+        self.assertTrue(UPDATER.healthy(self.release, (3, 2, 0)))
+        (self.bin / "auto-cpufreq-install").touch()
+        self.assertFalse(UPDATER.healthy(self.release, (3, 2, 0)))
+
+    def test_unprivileged_check_validates_files_and_observes_systemd_state(self):
+        self.deploy_daemon("enabled-active")
+        self.patch(os, geteuid=lambda: 1000)
+        original_is_dir = Path.is_dir
+        with patch.object(Path, "is_dir", lambda path: path == Path("/run/systemd/system") or original_is_dir(path)), \
+             patch.object(UPDATER, "command_version", return_value=(3, 2, 0)), \
+             patch.object(UPDATER, "run", return_value=CompletedProcess([], 0, "LoadState=loaded\nActiveState=active\nSubState=running\n")) as runner:
+            self.assertTrue(UPDATER.healthy(self.release, (3, 2, 0)))
+            self.assertEqual(runner.call_args.args[0][0], "systemctl")
+            runner.return_value = CompletedProcess([], 0, "LoadState=loaded\nActiveState=activating\nSubState=auto-restart\n")
+            self.assertFalse(UPDATER.healthy(self.release, (3, 2, 0)))
+            (self.bin / "auto-cpufreq-install").unlink()
+            runner.reset_mock()
+            self.assertFalse(UPDATER.healthy(self.release, (3, 2, 0)))
+            runner.assert_not_called()
+            (self.bin / "auto-cpufreq-remove").unlink()
+            (self.bin / "cpufreqctl.auto-cpufreq").unlink()
+            (self.install / ".power-state").rmdir()
+            runner.return_value = CompletedProcess([], 1, "LoadState=not-found\nActiveState=inactive\nSubState=dead\n")
+            self.assertTrue(UPDATER.healthy(self.release, (3, 2, 0)))
 
     def test_no_downgrade_and_development_checkout_guard(self):
         self.patch(UPDATER, latest_release=lambda: "v3.1.0")

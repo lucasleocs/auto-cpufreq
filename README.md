@@ -691,7 +691,7 @@ For source installations, update auto-cpufreq by running:
 sudo auto-cpufreq --update
 ```
 
-The updater checks the [latest published release](https://github.com/AdnanHodzic/auto-cpufreq/releases), downloads that exact release tag, and runs the source installer. It does not depend on the installed virtual environment, so it can also replace a damaged environment with a fresh one. If the latest release is already installed and healthy, no reinstallation is needed. This command can also retry an interrupted source update.
+The updater checks the [latest published release](https://github.com/AdnanHodzic/auto-cpufreq/releases), downloads that exact release tag, and runs the source installer. It does not depend on the installed virtual environment, so it can also replace a damaged environment with a fresh one. If the latest release is already installed and healthy, no reinstallation is needed. This command can also retry an interrupted source update or restore missing integration files when the installed release can still be identified. Unrecognized or conflicting files are not overwritten.
 
 The installer verifies the new generation before switching to it and preserves whether the source daemon was enabled and running. An enabled daemon that has failed is started again; a removed daemon remains removed. If an update fails, it reports the error instead of claiming success.
 
@@ -923,7 +923,7 @@ peripheral = power_supply_name
 
 ### Recovering an older source installation
 
-Normally, `sudo auto-cpufreq --update` is sufficient. If an older source installation fails before its updater can run (for example, with `ModuleNotFoundError`), use the latest official release's source installer to replace it without first uninstalling the old daemon or environment. This is only for installations made with `auto-cpufreq-installer`, not native packages.
+Normally, `sudo auto-cpufreq --update` is sufficient. If an older source installation cannot run its updater (for example, with `ModuleNotFoundError`) or its updater aborts while removing the old daemon, use the latest official release's source installer to replace it without first uninstalling the old daemon or environment. This is only for installations made with `auto-cpufreq-installer`, not native packages.
 
 Run the following command to automatically download and install the latest stable release. No version number or manual download is needed:
 
@@ -944,7 +944,7 @@ sudo env AUTO_CPUFREQ_UPDATE_VERSION="${tag#v}" bash "$dir/auto-cpufreq-installe
 '
 ```
 
-Use this procedure only if the old source updater cannot run. It requires the recovery-capable installer to have been published in a stable release; do not use it to downgrade a newer development or prerelease installation.
+Use this procedure only if the old source updater cannot complete the update. It requires the recovery-capable installer to have been published in a stable release; do not use it to downgrade a newer development or prerelease installation.
 
 The installer checks ownership and preserves the existing daemon state where it can be identified. It does not require Python from the broken installation. If it reports a conflict with a custom or native installation, do not delete those files blindly; inspect the reported conflict first.
 

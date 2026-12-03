@@ -18,6 +18,8 @@ from urllib.request import Request, urlopen
 ROOT = Path("/opt/auto-cpufreq")
 LOCK_DIR = Path("/run/auto-cpufreq")
 COMMAND = Path("/usr/local/bin/auto-cpufreq")
+ICON = Path("/usr/share/pixmaps/auto-cpufreq.png")
+POLICY = Path("/usr/share/polkit-1/actions/org.auto-cpufreq.pkexec.policy")
 GITHUB = "https://github.com/AdnanHodzic/auto-cpufreq"
 API = "https://api.github.com/repos/AdnanHodzic/auto-cpufreq/releases/latest"
 VERSION = r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"
@@ -68,37 +70,53 @@ def active_generation():
     return target
 
 
-def generation_version(generation):
-    secure_path(generation / ".complete")
-    version = read_metadata(generation / "version")
+def generation_version(generation, *, recovery=False):
     tag = read_metadata(generation / "release-tag")
     if not tag:
         raise ValueError("Development checkouts must be replaced using the source installer.")
-    if version_parts(version) != version_parts(tag):
+    tagged_version = version_parts(tag)
+    if not recovery or exists(generation / ".complete"):
+        secure_path(generation / ".complete")
+    # A surviving stable tag can identify a damaged generation, but cannot
+    # make it healthy or excuse conflicting metadata.
+    if recovery and not exists(generation / "version"):
+        return tagged_version
+    if version_parts(read_metadata(generation / "version")) != tagged_version:
         raise ValueError("The installed source version does not match its release tag.")
-    return version_parts(version)
+    return tagged_version
 
 
 def installed_version(generation):
     if generation is not None:
-        try:
-            return generation_version(generation)
-        except FileNotFoundError:
-            # A legacy generation may still be active after an interrupted
-            # migration. A prepared tagged candidate supplies the retry target.
-            if not exists(ROOT / ".daemon-intent"):
-                raise
+        if exists(generation / "release-tag"):
+            return generation_version(generation, recovery=True)
+        # Only a pre-metadata legacy generation with pending migration intent
+        # may use a prepared candidate. A missing tag alone is ambiguous.
+        if exists(generation / "version") or not exists(ROOT / ".daemon-intent"):
+            raise ValueError("The active source release tag is missing. Use the source installer for recovery.")
+        secure_path(ROOT / ".daemon-intent")
     releases = ROOT / "releases"
     secure_path(releases, directory=True)
     versions = []
+    complete = False
     for path in releases.iterdir():
         if not re.fullmatch(r"[0-9a-f]{12}\.[a-zA-Z0-9]{8}", path.name):
             continue
         secure_path(path, directory=True)
-        if exists(path / ".complete") and exists(path / "release-tag"):
-            if read_metadata(path / "release-tag"):
-                versions.append(generation_version(path))
-    if not versions:
+        if not exists(path / "release-tag"):
+            if exists(path / "version"):
+                if exists(path / ".complete"):
+                    raise ValueError("A complete source generation is missing its release tag. Use the source installer for recovery.")
+                # The installer writes version before release-tag. An early
+                # interruption supplies a version floor, not a verified target.
+                versions.append(version_parts(read_metadata(path / "version")))
+            continue
+        # Without an identified active generation, conflicting or development
+        # metadata must not silently authorize a downgrade to an older release.
+        versions.append(generation_version(path, recovery=True))
+        if exists(path / ".complete"):
+            complete = True
+    if not complete:
         raise ValueError("No verified installed release version was found. Use the source installer for recovery.")
     # A missing current link must never cause an automatic downgrade.
     return max(versions)
@@ -179,39 +197,86 @@ raise SystemExit(0 if valid else 1)
         return False
 
 
+def matching_file(path, template, mode):
+    secure_path(path.parent, directory=True)
+    info = secure_path(path)
+    secure_path(template)
+    return stat.S_IMODE(info.st_mode) == mode and path.read_bytes() == template.read_bytes()
+
+
 def healthy(generation, version):
-    if generation is None or exists(ROOT / ".daemon-intent") or command_version() != version \
-        or not gtk_runtime_healthy(generation):
+    if generation is None or exists(ROOT / ".daemon-intent"):
         return False
     # Failed/restarting services need repair, not the normal up-to-date exit.
     # This read-only query can also be used by an unprivileged GTK check.
     try:
+        if generation_version(generation) != version:
+            return False
+        share = generation / "share"
+        scripts = share / "scripts"
+        images = share / "images"
+        for directory in (share, scripts, images):
+            secure_path(directory, directory=True)
+        if any(not secure_path(path).st_mode & stat.S_IROTH
+               for path in (scripts / "style.css", images / "icon.png")):
+            return False
+        # Check the public wrapper before executing it. The desktop menu entry
+        # is optional, since desktop-file-install may not be available.
+        public_files = (
+            (COMMAND, scripts / "auto-cpufreq-venv-wrapper", 0o755),
+            (COMMAND.with_name(COMMAND.name + "-gtk"), scripts / "start_app", 0o755),
+            (ICON, images / "icon.png", 0o644),
+            (POLICY, scripts / POLICY.name, 0o644),
+        )
+        if not all(matching_file(*entry) for entry in public_files) \
+            or command_version() != version or not gtk_runtime_healthy(generation):
+            return False
+
+        marker = exists(COMMAND.with_name(COMMAND.name + "-remove"))
+        install_marker = exists(COMMAND.with_name(COMMAND.name + "-install"))
+        power = exists(ROOT / ".power-state")
+        if power:
+            secure_path(ROOT / ".power-state", directory=True)
+        cpufreqctl = (COMMAND.parent / "cpufreqctl.auto-cpufreq", scripts / "cpufreqctl.sh", 0o755)
+        if marker or install_marker:
+            helpers = (
+                (COMMAND.with_name(COMMAND.name + "-remove"), scripts / "auto-cpufreq-remove.sh", 0o755),
+                (COMMAND.with_name(COMMAND.name + "-install"), scripts / "auto-cpufreq-install.sh", 0o755),
+                cpufreqctl,
+            )
+            if not all(matching_file(*entry) for entry in helpers):
+                return False
+        elif exists(cpufreqctl[0]) and not matching_file(*cpufreqctl):
+            return False
         if os.geteuid() != 0:
             # Ownership and power-service checks need root. The background
             # GTK check can still observe systemd's read-only failed state.
             if Path("/run/systemd/system").is_dir():
                 service = run(
-                    ["systemctl", "show", "--no-pager", "-p", "ActiveState", "-p", "SubState", "auto-cpufreq.service"],
+                    ["systemctl", "show", "--no-pager", "-p", "LoadState", "-p", "ActiveState",
+                     "-p", "SubState", "-p", "UnitFileState", "auto-cpufreq.service"],
                     text=True, capture_output=True, timeout=15,
                 )
-                return not any(state in service.stdout.splitlines()
-                               for state in ("ActiveState=failed", "SubState=auto-restart"))
-            return True
-        script = generation / "share/scripts/auto-cpufreq-remove.sh"
-        for directory in (generation / "share", script.parent):
-            secure_path(directory, directory=True)
+                properties = dict(line.split("=", 1) for line in service.stdout.splitlines() if "=" in line)
+                if properties.get("LoadState") == "not-found" and properties.get("ActiveState") == "inactive":
+                    return not (marker or install_marker or power)
+                return (service.returncode == 0 and properties.get("LoadState") == "loaded"
+                        and properties.get("ActiveState") in ("active", "inactive")
+                        and marker and (power or (properties.get("ActiveState") == "inactive"
+                                                  and properties.get("UnitFileState") == "disabled")))
+            return not power or marker
+        script = scripts / "auto-cpufreq-remove.sh"
         secure_path(script)
         result = run(["bash", str(script), "--source", "--health"],
                      text=True, capture_output=True, timeout=15)
         state = result.stdout.strip()
         if result.returncode != 0 or state not in STATES:
             return False
-        marker = exists(COMMAND.with_name(COMMAND.name + "-remove"))
-        power = exists(ROOT / ".power-state")
         if state == "absent":
-            return not (marker or power)
+            # cpufreqctl can also be deployed by --debug without a daemon.
+            return not (marker or install_marker or power)
         return marker and (power or state == "disabled-inactive")
-    except (OSError, TimeoutExpired):
+    except (OSError, TimeoutExpired, ValueError):
         return False
 
 
