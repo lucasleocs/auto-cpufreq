@@ -367,11 +367,10 @@ def acquire_source_operation_lock():
         raise
 
 
-def _source_daemon_operation(install, lock_fd=None):
+def _source_daemon_operation(install):
     fd = None
     try:
-        if lock_fd is None:
-            fd = acquire_source_operation_lock()
+        fd = acquire_source_operation_lock()
         return _change_source_daemon(install)
     except (OSError, RuntimeError) as error:
         print(f"Error: source daemon operation failed: {error}")

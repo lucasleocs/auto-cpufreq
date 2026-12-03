@@ -408,6 +408,27 @@ deploy_daemon_state() {{
         self.assertFalse((self.install / ".daemon-intent").exists())
         self.assertIn("previous usable release", result.stdout)
 
+    def test_failed_cli_publication_checks_old_runtime_once_before_rollback(self):
+        self.prepare_broken_source()
+        for executable in ("python", "auto-cpufreq", "auto-cpufreq-gtk"):
+            path = self.release / "venv" / "bin" / executable
+            path.write_text("#!/bin/sh\necho 3.2.0\n")
+            path.chmod(0o755)
+        result = self.call(self.mock_build() + f"""
+verify_command_version() {{
+    [ "$1" != "$AUTO_CPUFREQ_FILE" ] || return 1
+    if [ "$1" = '{self.release}/venv/bin/auto-cpufreq' ]; then
+        echo old-cli-check >> '{self.log}'
+    fi
+}}
+tool_install
+""", SERVICE_STATE="enabled-active", OLD_HEALTHY="1")
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual((self.install / "current").resolve(), self.release)
+        self.assertEqual(self.service_state.read_text().strip(), "enabled-active")
+        self.assertFalse((self.install / ".daemon-intent").exists())
+        self.assertEqual(self.log.read_text().splitlines().count("old-cli-check"), 1)
+
     def test_candidate_metadata_requires_requested_exact_release_tag(self):
         self.release.mkdir(parents=True)
         subprocess.run(["git", "init", "-q", str(self.checkout)], check=True)

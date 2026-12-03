@@ -179,6 +179,7 @@ def main(monitor, live, daemon, install, update, remove, force, turbo, config, s
                 previous_stdout = sys.stdout
                 try:
                     sys.stdout = NullWriter()
+                    
                     while not live_stop.wait(1):
                         set_autofreq()
                 except KeyboardInterrupt:
@@ -247,9 +248,12 @@ def main(monitor, live, daemon, install, update, remove, force, turbo, config, s
             root_check()
             if IS_INSTALLED_WITH_SNAP:
                 print("Detected auto-cpufreq was installed using snap")
+                # refresh snap directly using this command
+                # path wont work in this case
+
                 print("Please update using snap package manager, i.e: `sudo snap refresh auto-cpufreq`.")
-            elif IS_INSTALLED_WITH_AUR:
-                print("Arch-based distribution with AUR support detected. Please refresh auto-cpufreq using your AUR helper.")
+                #check for AUR 
+            elif IS_INSTALLED_WITH_AUR: print("Arch-based distribution with AUR support detected. Please refresh auto-cpufreq using your AUR helper.")
             elif not is_source_installation():
                 check_for_update()
                 sys.exit(1)

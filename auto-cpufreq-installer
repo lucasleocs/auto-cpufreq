@@ -1029,20 +1029,15 @@ function previous_runtime_usable {
 }
 
 function recover_previous_installation {
-  local old_release="$1" old_venv="$2" old_share="$3" desired="$4" change_power="$5" state
-  if previous_runtime_usable "$old_venv" "$old_share"; then
-    if rollback_installation "$old_release" \
-      && deploy_daemon_state "$desired" "$old_share" "$change_power" \
-      && state="$(read_daemon_state --health)" && [ "$state" = "$desired" ] \
-      && rm -f -- "$INSTALL_ROOT/.daemon-intent"; then
-      echo "The previous usable release and daemon state were restored."
-      return 0
-    fi
-    echo "Error: Could not fully restore the previous installation. Daemon intent was kept."
-  else
-    # Do not replace a usable new CLI with the same broken venv that led here.
-    echo "The previous Python runtime is unusable. The prepared release and daemon intent were kept for retry."
+  local old_release="$1" old_share="$2" desired="$3" change_power="$4" state
+  if rollback_installation "$old_release" \
+    && deploy_daemon_state "$desired" "$old_share" "$change_power" \
+    && state="$(read_daemon_state --health)" && [ "$state" = "$desired" ] \
+    && rm -f -- "$INSTALL_ROOT/.daemon-intent"; then
+    echo "The previous usable release and daemon state were restored."
+    return 0
   fi
+  echo "Error: Could not fully restore the previous installation. Daemon intent was kept."
   return 1
 }
 
@@ -1271,13 +1266,22 @@ function prepare_source_release {
 }
 
 function tool_install {
-  local active_version cli_published=false integration_files_published=false prepared_share_dir
-  local previous_release="" previous_retained="" desktop_file=""
+  local active_version
+  local cli_published=false
+  local integration_files_published=false
+  local prepared_share_dir
+  local previous_release=""
+  local previous_retained="" desktop_file=""
   local old_venv="$INSTALL_ROOT/venv" old_share="$LEGACY_SHARE_DIR"
   local observed_state desired_state pending_intent state change_power=true
   local -a PUBLIC_FILE_BACKUPS PUBLIC_FILE_MODES PUBLIC_FILE_TARGETS
 
-  PUBLIC_FILE_TARGETS=("$AUTO_CPUFREQ_FILE" "$IMG_FILE" "$ORG_FILE" "$AUTO_CPUFREQ_GTK_FILE")
+  PUBLIC_FILE_TARGETS=(
+    "$AUTO_CPUFREQ_FILE"
+    "$IMG_FILE"
+    "$ORG_FILE"
+    "$AUTO_CPUFREQ_GTK_FILE"
+  )
   echo
   validate_install_layout && validate_integration_files && native_installation_absent \
     && source_processes_stopped live || return 1
@@ -1296,7 +1300,7 @@ function tool_install {
   # Prepare everything before stopping a potentially working old daemon.
   prepare_source_release || return 1
   prepared_share_dir="$PREPARED_RELEASE/share"
-  if command -v desktop-file-install >/dev/null 2>&1; then
+  if command -v desktop-file-install > /dev/null 2>&1; then
     if ! desktop-file-install --dir="$PREPARED_RELEASE" "$prepared_share_dir/scripts/$AUTO_CPUFREQ_GTK_DESKTOP_FILE"; then
       echo "Error: Failed to prepare the auto-cpufreq desktop entry."
       discard_release "$PREPARED_RELEASE"
@@ -1355,10 +1359,11 @@ function tool_install {
   fi
 
   if ! publish_file "$prepared_share_dir/scripts/auto-cpufreq-venv-wrapper" "$AUTO_CPUFREQ_FILE" 755; then
-    echo "Error: Failed to install the auto-cpufreq command wrapper."
+    echo "Error: Failed to install auto-cpufreq command wrapper."
   elif ! activate_release "$PREPARED_RELEASE"; then
     echo "Error: Failed to activate the prepared source release."
-  elif ! active_version="$("$PREPARED_RELEASE/venv/bin/python" -I -c 'from importlib.metadata import version; print(version("auto-cpufreq"))')" \
+  elif ! active_version="$("$PREPARED_RELEASE/venv/bin/python" -I -c \
+    'from importlib.metadata import version; print(version("auto-cpufreq"))')" \
     || ! verify_command_version "$AUTO_CPUFREQ_FILE" "$active_version"; then
     echo "Error: The installed auto-cpufreq command failed its final version check."
   else
@@ -1380,9 +1385,9 @@ function tool_install {
     integration_files_published=true
   fi
 
-  if ! $integration_files_published; then
+  if [ "$integration_files_published" != true ]; then
     if previous_runtime_usable "$old_venv" "$old_share"; then
-      recover_previous_installation "$previous_release" "$old_venv" "$old_share" "$desired_state" "$change_power"
+      recover_previous_installation "$previous_release" "$old_share" "$desired_state" "$change_power"
     elif $cli_published; then
       echo "The new CLI works, but public integration is incomplete. Retry installation; the daemon intent was kept."
     else
@@ -1398,10 +1403,11 @@ function tool_install {
     echo "Error: The new release could not restore the requested daemon state ($desired_state)."
     if ! state="$(daemon_cleanup_state)" || ! cleanup_owned_daemon "$state"; then
       echo "Error: Failed to clean up the new daemon. The active release and intent were kept; retry installation."
-    else
-      if ! recover_previous_installation "$previous_release" "$old_venv" "$old_share" "$desired_state" "$change_power"; then
-        echo "Daemon recovery is pending; retry the source installer."
-      fi
+    elif ! previous_runtime_usable "$old_venv" "$old_share"; then
+      # Do not replace a usable new CLI with the same broken venv that led here.
+      echo "The previous Python runtime is unusable. The prepared release and daemon intent were kept for retry."
+    elif ! recover_previous_installation "$previous_release" "$old_share" "$desired_state" "$change_power"; then
+      echo "Daemon recovery is pending; retry the source installer."
     fi
     return 1
   fi
@@ -1422,8 +1428,10 @@ function tool_install {
     echo "Error: The new release is active, but temporary integration cleanup failed."
     return 1
   fi
-  if command -v update-desktop-database >/dev/null 2>&1; then
-    update-desktop-database "$APPLICATIONS_PATH" || echo "Warning: Failed to refresh the desktop application database."
+  if command -v update-desktop-database > /dev/null 2>&1; then
+    if ! update-desktop-database "$APPLICATIONS_PATH"; then
+      echo "Warning: Failed to refresh the desktop application database."
+    fi
   fi
 
   if ! release_in_use "$INSTALL_ROOT/venv"; then
@@ -1507,8 +1515,8 @@ function tool_remove {
 
   # The service manager has stopped the daemon. Do not kill unrelated process
   # command lines (including other installations or a concurrent shell).
-  # Keep the source templates until public files have been removed, so an
-  # interrupted removal can still validate the remaining files on retry.
+  # Keep the versioned source tree until every public integration path has
+  # been removed. A partial cleanup then remains retryable with this installer.
   for managed_file in "${managed_files[@]}"; do
     if ! rm -f -- "$managed_file"; then
       echo "Error: Source installation removal is incomplete."
@@ -1521,6 +1529,7 @@ function tool_remove {
       || echo "Warning: Failed to refresh the desktop application database."
   fi
 
+  # Remove every source generation only after daemon removal has completed.
   if ! rm -rf -- "$LEGACY_SHARE_DIR" "$INSTALL_ROOT"; then
     echo "Error: Source installation removal is incomplete."
     return 1

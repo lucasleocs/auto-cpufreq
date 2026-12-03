@@ -695,7 +695,9 @@ The updater checks the [latest published release](https://github.com/AdnanHodzic
 
 The installer verifies the new generation before switching to it and preserves whether the source daemon was enabled and running. An enabled daemon that has failed is started again; a removed daemon remains removed. If an update fails, it reports the error instead of claiming success.
 
-Source updates hold the same operation lock as the installer and daemon management until the update finishes. Close any running `--live` or `--monitor` session before installing, removing or updating. By default, the release is downloaded to a temporary directory under `/opt/auto-cpufreq/source`. To use a different secure, root-owned staging parent, run `sudo auto-cpufreq --update=/path/to/directory`.
+Source updates hold the same operation lock as the installer and daemon management until the update finishes. Close any running `--live` or `--monitor` session before installing, removing or updating. By default, the release is downloaded to a temporary directory under `/opt/auto-cpufreq/source`. A custom staging parent must be a secure, root-owned directory.
+
+Update and create the staging directory under a custom parent by running: `sudo auto-cpufreq --update=/path/to/directory`
 
 Development checkouts are not advanced by `--update`. To replace one, run `sudo ./auto-cpufreq-installer --install` from the desired revision. For installations managed by a distribution package manager, use that package manager to update instead.
 
