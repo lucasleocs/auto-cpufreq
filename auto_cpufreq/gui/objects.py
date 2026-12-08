@@ -15,7 +15,7 @@ from auto_cpufreq.gui.desktop import open_containing_folder
 # Keep existing import path for downstream consumers while the implementation
 # lives next to the other view-specific GTK code.
 from auto_cpufreq.gui.monitor_view import MonitorModeView
-from auto_cpufreq.core import get_formatted_version, get_override, get_turbo_override
+from auto_cpufreq.core import get_formatted_version, get_override, get_turbo_override, is_source_installation
 from auto_cpufreq.globals import GITHUB, IS_INSTALLED_WITH_AUR, IS_INSTALLED_WITH_SNAP
 from auto_cpufreq.power_helper import bluetoothctl_exists
 
@@ -60,7 +60,7 @@ def _run_privileged_async(arguments, callback):
     def worker():
         try:
             result = run(
-                ["pkexec", "auto-cpufreq", *arguments],
+                ["pkexec", "/usr/local/bin/auto-cpufreq" if is_source_installation() else "auto-cpufreq", *arguments],
                 stdout=PIPE,
                 stderr=PIPE,
                 text=True,

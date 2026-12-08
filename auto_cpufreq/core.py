@@ -9,7 +9,7 @@ from math import isclose
 from pathlib import Path
 from pickle import dump, load
 from shutil import copy
-from subprocess import call, DEVNULL, getoutput, run
+from subprocess import call, DEVNULL, getoutput, run, TimeoutExpired
 from tempfile import mkstemp
 from time import sleep
 from warnings import filterwarnings
@@ -141,7 +141,7 @@ def is_source_installation():
     relative = package_file.relative_to(releases).parts
     return len(relative) > 2 and relative[1] == "venv"
 
-def run_source_updater(*args, **kwargs):
+def run_source_updater(*args, privileged=False, **kwargs):
     # The CLI/GUI can also be invoked through their venv entry points. Use
     # the same stable helper as the wrapper, without invoking an older wrapper
     # that might have survived an interrupted migration.
@@ -150,7 +150,22 @@ def run_source_updater(*args, **kwargs):
         info = path.lstat()
         if not kind(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
             raise PermissionError(f"Unsafe source updater path: {path}")
-    return run([sys.executable, "-I", "-S", str(updater), *args], **kwargs)
+    python = sys.executable
+    if privileged:
+        # Recovery must not depend on either the public wrapper or the venv.
+        # Only fixed distro interpreters may be submitted to pkexec.
+        for python in ("/usr/bin/python3", "/usr/bin/python3.9"):
+            try:
+                probe = run([python, "-I", "-S", "-c", "import sys; sys.exit(sys.version_info < (3, 9))"],
+                            capture_output=True, timeout=15)
+            except (OSError, TimeoutExpired):
+                continue
+            if probe.returncode == 0:
+                break
+        else:
+            raise OSError("Python 3.9 or newer is required by the source updater.")
+    command = [python, "-I", "-S", str(updater), *args]
+    return run((["pkexec"] if privileged else []) + command, **kwargs)
 
 
 def check_for_update():
@@ -416,19 +431,19 @@ def _change_source_daemon(install, *, state="enabled-active", preserve_runtime=F
             return 1
         has_intent = True
 
-    def record_removal_intent():
-        # Keep explicit removal authoritative through interruptions or failed
-        # cleanup, even if a previous migration left an enabled intent.
+    def record_intent(desired):
+        # Persist the requested state before mutations, including an explicit
+        # removal overriding an unfinished installation or migration.
         fd, temporary = mkstemp(prefix=".daemon-intent.", dir=intent.parent)
         try:
             with os.fdopen(fd, "w") as stream:
-                stream.write("absent\n")
+                stream.write(f"{desired}\n")
             os.replace(temporary, intent)
         finally:
             Path(temporary).unlink(missing_ok=True)
 
     if not install and has_intent:
-        record_removal_intent()
+        record_intent("absent")
 
     # Validate the daemon scripts before touching power services or runtime files.
     helpers = {
@@ -448,7 +463,9 @@ def _change_source_daemon(install, *, state="enabled-active", preserve_runtime=F
     if status not in (0, 10):
         return status
     power_state = SOURCE_INSTALL_ROOT / ".power-state"
-    pending = marker.exists() or power_state.exists() or power_state.is_symlink() or status == 10
+    has_power_state = power_state.exists() or power_state.is_symlink()
+    preserve_power = install and preserve_runtime and has_power_state and disable_power
+    pending = marker.exists() or (has_power_state and not preserve_power) or status == 10
     runtime_paths = (governor_override_state, auto_cpufreq_stats_path)
     previous_helpers = {}
     previous_runtime = set()
@@ -469,6 +486,10 @@ def _change_source_daemon(install, *, state="enabled-active", preserve_runtime=F
         if auto_cpufreq_stats_path in previous_runtime:
             # A daemon that fails during startup may already have truncated the old log.
             previous_stats = auto_cpufreq_stats_path.read_bytes()
+        # The outer installer owns migration intent until publication commits.
+        # Standalone deployment must record its own goal before any mutation.
+        if not preserve_runtime:
+            record_intent(state)
         # Publish the removal marker first so interruption is recoverable.
         for path, template in helpers.items():
             if path in previous_helpers:
@@ -487,8 +508,11 @@ def _change_source_daemon(install, *, state="enabled-active", preserve_runtime=F
         # An intentionally disabled, inactive legacy service may never have
         # changed the host power settings. Do not introduce such changes during
         # migration when its original deployment has no power-state journal.
-        if not disable_power or not source_script("auto-cpufreq-power-state.sh", "disable"):
+        power_args = ("--preserve",) if preserve_power else ()
+        if not disable_power or not source_script("auto-cpufreq-power-state.sh", "disable", *power_args):
             if not source_script("auto-cpufreq-install.sh", "--source", *state_args, *share_args):
+                if not preserve_runtime:
+                    intent.unlink()
                 return 0
         print("Error: daemon deployment failed; attempting cleanup.")
     elif not pending:
@@ -496,12 +520,12 @@ def _change_source_daemon(install, *, state="enabled-active", preserve_runtime=F
         print("auto-cpufreq daemon is already removed.")
         return 0
     elif not has_intent:
-        record_removal_intent()
+        record_intent("absent")
 
     # Never restore competing daemons unless the owned service was stopped.
     if source_script("auto-cpufreq-remove.sh", "--source"):
         return 1
-    if (not install or disable_power) and source_script("auto-cpufreq-power-state.sh", "restore"):
+    if not preserve_power and (not install or disable_power) and source_script("auto-cpufreq-power-state.sh", "restore"):
         return 1
 
     for path in runtime_paths:
@@ -522,7 +546,7 @@ def _change_source_daemon(install, *, state="enabled-active", preserve_runtime=F
                 path.chmod(previous_helpers[path])
             continue
         path.unlink(missing_ok=True)
-    if not install:
+    if not install or not preserve_runtime:
         intent.unlink(missing_ok=True)
     return 1 if install else 0
 

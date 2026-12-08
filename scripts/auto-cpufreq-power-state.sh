@@ -49,9 +49,39 @@ read_unit() {
     [ "$status" = 0 ] && [ -n "$unit_id" ] && [ -n "$load_state" ] && [ -n "$active_state" ]
 }
 
+read_record() {
+    local record="$state_dir/$1" extra
+    [ ! -L "$record" ] && [ -f "$record" ] \
+        && [ "$(stat -c '%u:%a' "$record")" = 0:600 ] || return 1
+    read -r previous phase extra < "$record" || return 1
+    case "$previous" in active|inactive|failed) ;; *) return 1;; esac
+    case "$phase" in ''|restoring) ;; *) return 1;; esac
+    [ -z "$extra" ] && cmp -s "$record" <(printf '%s\n' "$previous${phase:+ $phase}")
+}
+
+write_record() {
+    local temporary
+    temporary="$(mktemp "$install_root/.power-unit.XXXXXXXX")" || return 1
+    if ! printf '%s\n' "$2" > "$temporary" || ! mv -T "$temporary" "$state_dir/$1"; then
+        rm -f -- "$temporary"
+        return 1
+    fi
+}
+
 disable_unit() {
-    local unit="$1" record
+    local unit="$1" previous phase
     read_unit "$unit" || return 1
+    if [ -e "$state_dir/$unit" ] || [ -L "$state_dir/$unit" ]; then
+        read_record "$unit" && [ -z "$phase" ] || return 1
+        # Migration must not replace the original snapshot or re-mask a
+        # service the administrator unmasked. Refuse a competing active unit.
+        if [ "$file_state" = masked ]; then
+            case "$active_state" in
+                active|activating|reloading|deactivating) systemctl stop "$unit" || return 1; return 0;;
+            esac
+        fi
+        case "$active_state" in inactive|failed) return 0;; *) return 1;; esac
+    fi
     if [ "$load_state" = not-found ]; then
         case "$active_state" in
             inactive|failed) return 0;;
@@ -80,13 +110,9 @@ disable_unit() {
     fi
     [ "$load_state" = loaded ] || return 1
 
-    record="$(mktemp "$install_root/.power-unit.XXXXXXXX")" || return 1
     # Record before changing anything so a failed mask/stop or interruption
     # leaves enough information to recover. Masking retains enablement links.
-    if ! printf '%s\n' "$active_state" > "$record" || ! mv -T "$record" "$state_dir/$unit"; then
-        rm -f -- "$record"
-        return 1
-    fi
+    write_record "$unit" "$active_state" || return 1
     echo "* Temporarily masking $unit"
     systemctl mask "$unit" || return 1
     # It may have been D-Bus activated after the initial snapshot.
@@ -99,22 +125,24 @@ disable_unit() {
 }
 
 restore_unit() {
-    local unit="$1" record previous
+    local unit="$1" record previous phase
     record="$state_dir/$unit"
     [ ! -e "$record" ] && [ ! -L "$record" ] && return 0
-    [ ! -L "$record" ] && [ -f "$record" ] || return 1
-    previous="$(cat "$record")" || return 1
-    case "$previous" in active|inactive|failed) ;; *) return 1;; esac
+    read_record "$unit" || return 1
 
     systemd_running && read_unit "$unit" || return 1
     # Only undo a persistent mask. Honor a runtime mask independently added
     # by an administrator since installation.
     if [ "$file_state" = masked ]; then
         echo "* Restoring $unit"
+        # Persist this before unmasking: retry must still start the previously
+        # active service if interruption occurs between unmask and start.
+        write_record "$unit" "$previous restoring" || return 1
+        phase=restoring
         systemctl unmask "$unit" || return 1
         read_unit "$unit" || return 1
     fi
-    if [ "$previous" = active ] && [ "$active_state" != active ]; then
+    if [ "$phase" = restoring ] && [ "$previous" = active ] && [ "$active_state" != active ]; then
         if [ "$load_state" = not-found ]; then
             echo "Warning: $unit is no longer installed; skipping restart." >&2
         elif [ "$load_state" = masked ] || [[ "$file_state" = masked* ]]; then
@@ -194,6 +222,13 @@ restore_bluetooth() {
     else
         echo "Warning: $bluetooth_config changed type or was removed; leaving it unchanged." >&2
     fi
+    forget_bluetooth
+}
+
+forget_bluetooth() {
+    local saved="$state_dir/bluetooth"
+    [ ! -e "$saved" ] && [ ! -L "$saved" ] && return 0
+    [ ! -L "$saved" ] && [ -d "$saved" ] || return 1
     # Remove the completed record together, so interruption during cleanup
     # cannot leave an incomplete snapshot to be mistaken for a pending edit.
     local retired
@@ -210,17 +245,27 @@ case "${1:-}" in
     disable)
         secure_root || fail "Unmanaged source installation: $install_root"
         if [ -e "$state_dir" ] || [ -L "$state_dir" ]; then
-            fail "Pending power setting changes in $state_dir; remove the daemon before retrying."
+            [ "${2:-}" = --preserve ] && secure_state \
+                || fail "Pending power setting changes in $state_dir; remove the daemon before retrying."
+        else
+            # Even an empty state distinguishes a new deployment from a legacy
+            # installation whose original host settings are unknown.
+            mkdir -m 700 "$state_dir" && secure_state || fail "Could not create $state_dir"
         fi
-        # Even an empty state distinguishes a new deployment from a legacy
-        # installation whose original host settings are unknown.
-        mkdir -m 700 "$state_dir" && secure_state || fail "Could not create $state_dir"
         if systemd_running; then
             for unit in "${units[@]}"; do
                 disable_unit "$unit" || fail "Could not disable $unit. Restore the recorded settings before retrying."
             done
         fi
-        disable_bluetooth || fail "Could not change Bluetooth boot settings."
+        if [ "${2:-}" != --preserve ]; then
+            disable_bluetooth || fail "Could not change Bluetooth boot settings."
+        fi
+        ;;
+    forget-bluetooth)
+        secure_root || fail "Unmanaged source installation: $install_root"
+        if [ -e "$state_dir" ] || [ -L "$state_dir" ]; then
+            secure_state && forget_bluetooth || fail "Could not record the explicit Bluetooth preference."
+        fi
         ;;
     restore)
         [ ! -L "$install_root" ] || fail "Unmanaged source installation: $install_root"
@@ -236,5 +281,5 @@ case "${1:-}" in
         restore_bluetooth || fail "Could not restore Bluetooth boot settings; retry removal."
         rmdir -- "$state_dir" || fail "Unexpected files in $state_dir; inspect before retrying."
         ;;
-    *) fail "Expected disable or restore.";;
+    *) fail "Expected disable, restore or forget-bluetooth.";;
 esac

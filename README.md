@@ -731,6 +731,8 @@ Uninstalling auto-cpufreq keeps your configuration file and doesn't remove syste
 
 If auto-cpufreq saved your previous power service and Bluetooth settings when installing the daemon, these settings will be restored when it's removed. If you're removing an older installation, you may need to check these settings manually and re-enable any power management services you were previously using (on systemd, for example, run `systemctl status tuned.service tuned-ppd.service power-profiles-daemon.service`).
 
+Updating auto-cpufreq won't change your Bluetooth boot setting. If you change it through the CLI or GUI, removing the daemon won't undo your choice. If you edit the Bluetooth configuration file by hand, removal leaves it alone unless it still matches the file auto-cpufreq wrote.
+
 If you've installed auto-cpufreq through a package manager, use that package manager to uninstall it.
 
 If removal fails, check the reported error and try again. On systems using s6, make sure removal is complete before reinstalling the daemon. If the installer reports leftover files it doesn't recognize or an s6 removal directory it has kept, check them and back up any custom files before removing them.
@@ -962,9 +964,9 @@ sudo env AUTO_CPUFREQ_UPDATE_VERSION="${tag#v}" bash "$dir/auto-cpufreq-installe
 
 This method works even if the Python virtual environment from your previous installation is broken. The installer will also keep your previous daemon settings whenever possible.
 
-If the installer reports conflicting files from another installation, check them before removing anything.
+Make sure the latest stable release includes recovery support. If the installer can tell which version you have, it won't install an older release. If you're using a development or prerelease version, use the source installer instead.
 
-Make sure the latest stable release includes recovery support. Don't use this method to downgrade a newer development or prerelease version.
+If the installer reports an unsafe directory, check the owner and permissions of the path shown in the error. If it reports conflicting files from another installation, check them before removing anything.
 
 **Q:** If after installing auto-cpufreq you're (still) experiencing:
 - high CPU temperatures

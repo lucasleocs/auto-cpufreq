@@ -204,6 +204,27 @@ def matching_file(path, template, mode):
     return stat.S_IMODE(info.st_mode) == mode and path.read_bytes() == template.read_bytes()
 
 
+def validate_install_target(expected=None):
+    # A rebuild cannot repair the host's directory policy. Reject it before
+    # downloading or publishing, including when invoked by external recovery.
+    directories = {ROOT.parent, COMMAND.parent, ICON.parent, POLICY.parent,
+                   Path("/usr/share/applications")}
+    for directory in sorted(directories, key=str):
+        for parent in reversed((directory, *directory.parents)):
+            if exists(parent):
+                secure_path(parent, directory=True)
+    if expected is None or not exists(ROOT):
+        return
+    generation = active_generation()
+    releases = ROOT / "releases"
+    if exists(releases):
+        secure_path(releases, directory=True)
+        candidates = [generation] if generation is not None else list(releases.iterdir())
+        if any(exists(path / "version") or exists(path / "release-tag") for path in candidates):
+            if version_parts(expected) < installed_version(generation):
+                raise ValueError("The recovery release is older than the installed version; refusing to downgrade.")
+
+
 def healthy(generation, version):
     if generation is None or exists(ROOT / ".daemon-intent"):
         return False
@@ -248,29 +269,14 @@ def healthy(generation, version):
                 return False
         elif exists(cpufreqctl[0]) and not matching_file(*cpufreqctl):
             return False
-        if os.geteuid() != 0:
-            # Ownership and power-service checks need root. The background
-            # GTK check can still observe systemd's read-only failed state.
-            if Path("/run/systemd/system").is_dir():
-                service = run(
-                    ["systemctl", "show", "--no-pager", "-p", "LoadState", "-p", "ActiveState",
-                     "-p", "SubState", "-p", "UnitFileState", "auto-cpufreq.service"],
-                    text=True, capture_output=True, timeout=15,
-                )
-                properties = dict(line.split("=", 1) for line in service.stdout.splitlines() if "=" in line)
-                if properties.get("LoadState") == "not-found" and properties.get("ActiveState") == "inactive":
-                    return not (marker or install_marker or power)
-                return (service.returncode == 0 and properties.get("LoadState") == "loaded"
-                        and properties.get("ActiveState") in ("active", "inactive")
-                        and marker and (power or (properties.get("ActiveState") == "inactive"
-                                                  and properties.get("UnitFileState") == "disabled")))
-            return not power or marker
         script = scripts / "auto-cpufreq-remove.sh"
         secure_path(script)
         result = run(["bash", str(script), "--source", "--health"],
                      text=True, capture_output=True, timeout=15)
         state = result.stdout.strip()
         if result.returncode != 0 or state not in STATES:
+            # A read-only query may lack access to the supervisor. Do not
+            # claim health; the privileged update rechecks before rebuilding.
             return False
         if state == "absent":
             # cpufreqctl can also be deployed by --debug without a daemon.
@@ -281,6 +287,7 @@ def healthy(generation, version):
 
 
 def select_release():
+    validate_install_target()
     generation = active_generation()
     installed = installed_version(generation)
     tag = latest_release()

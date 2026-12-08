@@ -243,6 +243,10 @@ function current_release {
 
 function validate_install_layout {
   local path
+  if path_exists /opt && ! secure_directory /opt; then
+    echo "Error: /opt must be a secure root-owned directory, not a symbolic link."
+    return 1
+  fi
   for path in "$INSTALL_ROOT" "$RELEASES_PATH" "$INSTALL_ROOT/venv" "$LEGACY_SHARE_DIR"; do
     if path_exists "$path" && ! secure_directory "$path"; then
       echo "Error: $path must be a secure root-owned directory, not a symbolic link."
@@ -872,7 +876,8 @@ function build_release_generation {
   fi
 
   if ! mkdir -p "$release_dir/share" \
-    || ! cp -r "$SOURCE_ROOT/scripts" "$SOURCE_ROOT/images" "$release_dir/share/"; then
+    || ! cp -r "$SOURCE_ROOT/scripts" "$SOURCE_ROOT/images" "$release_dir/share/" \
+    || ! chmod -R a+rX,go-w "$release_dir/share"; then
     echo "Error: Failed to install version-specific source resources."
     discard_release "$release_dir"
     return 1
@@ -971,13 +976,15 @@ function record_daemon_intent {
 # Stop only verified source units; don't run the old generation's Python or
 # discard user overrides, configuration, or the recorded daemon intent.
 function cleanup_owned_daemon {
-  local state="$1"
+  local state="$1" preserve_power="${2:-false}"
   if [ "$state" != absent ] || path_exists "$AUTO_CPUFREQ_FILE-remove" \
     || path_exists "$INSTALL_ROOT/.power-state"; then
     if ! bash "$SOURCE_ROOT/scripts/auto-cpufreq-remove.sh" --source \
-      || ! source_processes_stopped all \
-      || ! bash "$SOURCE_ROOT/scripts/auto-cpufreq-power-state.sh" restore; then
+      || ! source_processes_stopped all; then
       return 1
+    fi
+    if ! $preserve_power; then
+      bash "$SOURCE_ROOT/scripts/auto-cpufreq-power-state.sh" restore || return 1
     fi
   fi
   source_processes_stopped all || return 1
@@ -1044,16 +1051,23 @@ function recover_previous_installation {
 # Do not prune old releases used by GUI/CLI sessions, even when the active
 # link has switched. Older launchers can still contain a /current alias.
 function release_in_use {
-  local release_dir="$1" cmdline arg cwd
+  local release_dir="$1" cmdline arg cwd legacy_cli interactive
   local -a argv
   for cmdline in /proc/[0-9]*/cmdline; do
     argv=()
     { mapfile -d '' -t argv < "$cmdline"; } 2>/dev/null || continue
+    # A legacy CLI alias does not reveal which generation it imported. Keep
+    # old releases until that interactive session exits, but not for daemons.
+    legacy_cli=false
+    interactive=false
     for arg in "${argv[@]}"; do
       case "$arg" in
         "$release_dir"/*|"$CURRENT_PATH"/venv/bin/auto-cpufreq-gtk) return 0;;
+        "$CURRENT_PATH"/venv/bin/auto-cpufreq) legacy_cli=true;;
+        --stats|--monitor) interactive=true;;
       esac
     done
+    if $legacy_cli && $interactive; then return 0; fi
     cwd="$(readlink -- "${cmdline%/cmdline}/cwd" 2>/dev/null || true)"
     case "$cwd" in "$release_dir"|"$release_dir"/*) return 0;; esac
   done
@@ -1259,6 +1273,17 @@ function prepare_source_release {
     return 1
   fi
 
+  # Use the distro interpreter selected above, including EL's Python stream.
+  # Recovery and the regular updater share preflight and the version floor.
+  "$PYTHON_BIN" -I -S - "$SOURCE_ROOT/scripts/auto-cpufreq-source-update.py" "${AUTO_CPUFREQ_UPDATE_VERSION:-}" <<'PYTARGET' || return 1
+import runpy, sys
+try:
+    runpy.run_path(sys.argv[1])["validate_install_target"](sys.argv[2] or None)
+except (OSError, ValueError) as error:
+    print(f"Error: {error}", file=sys.stderr)
+    raise SystemExit(1)
+PYTARGET
+
   header "Installing necessary Python packages"
   if ! build_release; then
     return 1
@@ -1273,7 +1298,7 @@ function tool_install {
   local previous_release=""
   local previous_retained="" desktop_file=""
   local old_venv="$INSTALL_ROOT/venv" old_share="$LEGACY_SHARE_DIR"
-  local observed_state desired_state pending_intent state change_power=true
+  local observed_state desired_state pending_intent state change_power=true preserve_power=false
   local -a PUBLIC_FILE_BACKUPS PUBLIC_FILE_MODES PUBLIC_FILE_TARGETS
 
   PUBLIC_FILE_TARGETS=(
@@ -1327,6 +1352,7 @@ function tool_install {
   # Installing dependencies can take some time. Respect a change made through
   # the init manager during preparation unless resuming a recorded intent.
   desired_state="${pending_intent:-$observed_state}"
+  [ "$desired_state" = absent ] || preserve_power=true
   if [ "$desired_state" = disabled-inactive ] && ! path_exists "$INSTALL_ROOT/.power-state"; then
     change_power=false
   fi
@@ -1352,7 +1378,7 @@ function tool_install {
     return 1
   fi
 
-  if ! state="$(daemon_cleanup_state)" || ! cleanup_owned_daemon "$state"; then
+  if ! state="$(daemon_cleanup_state)" || ! cleanup_owned_daemon "$state" "$preserve_power"; then
     discard_public_file_backups
     echo "Error: Could not safely stop and clean up the old daemon. The previous release and intent were kept."
     return 1
@@ -1401,7 +1427,7 @@ function tool_install {
   if ! deploy_daemon_state "$desired_state" "$prepared_share_dir" "$change_power" \
     || ! state="$(read_daemon_state --health)" || [ "$state" != "$desired_state" ]; then
     echo "Error: The new release could not restore the requested daemon state ($desired_state)."
-    if ! state="$(daemon_cleanup_state)" || ! cleanup_owned_daemon "$state"; then
+    if ! state="$(daemon_cleanup_state)" || ! cleanup_owned_daemon "$state" "$preserve_power"; then
       echo "Error: Failed to clean up the new daemon. The active release and intent were kept; retry installation."
     elif ! previous_runtime_usable "$old_venv" "$old_share"; then
       # Do not replace a usable new CLI with the same broken venv that led here.

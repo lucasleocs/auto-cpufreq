@@ -43,7 +43,7 @@ if ! $state_only; then
 fi
 
 # root check
-if ((EUID != 0)); then
+if ((EUID != 0)) && ! { $source_mode && $health_only; }; then
   echo; echo "Must be run as root (i.e: 'sudo $0')."; echo
   exit 1
 fi

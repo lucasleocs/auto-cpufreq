@@ -320,6 +320,10 @@ def main(monitor, live, daemon, install, update, remove, force, turbo, config, s
             else:
                 footer()
                 root_check()
+                if is_source_installation():
+                    _lock_source_command()
+                    if _source_script("auto-cpufreq-power-state.sh", "forget-bluetooth"):
+                        raise click.ClickException("could not record the explicit Bluetooth preference")
                 bluetooth_disable()
                 footer()
         elif bluetooth_boot_on:
@@ -330,6 +334,10 @@ def main(monitor, live, daemon, install, update, remove, force, turbo, config, s
             else:
                 footer()
                 root_check()
+                if is_source_installation():
+                    _lock_source_command()
+                    if _source_script("auto-cpufreq-power-state.sh", "forget-bluetooth"):
+                        raise click.ClickException("could not record the explicit Bluetooth preference")
                 bluetooth_enable()
                 footer()
         elif debug:
